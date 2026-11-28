@@ -2822,7 +2822,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     VkPipelineStageFlags2 image_reads = VK_PIPELINE_STAGE_2_BLIT_BIT;
     if (lum_sample) image_reads |= VK_PIPELINE_STAGE_2_COPY_BIT;
     vkb_image_use(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image_reads, VK_ACCESS_2_TRANSFER_READ_BIT);
-    if (lum_sample) vkb_tex_lumbox_record(cb, im, n);
+    if (lum_sample) vkb_tex_lumbox_record(cb, im, n, t->serial);
     VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
         .dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

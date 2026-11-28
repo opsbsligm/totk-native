@@ -196,7 +196,7 @@ void vkb_tex_snap(VkCommandBuffer cb, vkb_image *im, const char *what);
 void vkb_tex_snap_flush(void);
 void vkb_tex_lumlog(const tex_t *t, uint64_t present);   // TOTK_LUMLOG (development)
 int vkb_tex_lumbox_active(uint64_t present);
-void vkb_tex_lumbox_record(VkCommandBuffer cb, vkb_image *im, uint64_t present);
+void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im, uint64_t present, uint64_t texture_serial);
 void vkb_tex_lumbox_finish(int slot);   // after the GPU's fence, before slot memory can be reused
 void vkb_dump_request(void);                // TOTK_DUMP_KEY=<dir>: F9 dumps a frame and traces its draws (development)
 void vkb_draw_trace_arm(uint64_t frame, long long n);   // TOTK_VK_DRAWTRACE from a frame on, armed while running

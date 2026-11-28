@@ -2544,6 +2544,9 @@ static void lumlog_print_box(uint64_t present, const uint32_t box[4], const uint
 typedef struct {
     const uint8_t *pixels;
     uint64_t present;
+    uint64_t texture_serial, image_serial;
+    uint32_t width, height;
+    VkFormat format;
     uint32_t count;
     int bgra;
     struct { uint32_t box[4], offset; } region[LUMBOX_COUNT];
@@ -2605,12 +2608,15 @@ int vkb_tex_lumbox_active(uint64_t present) {
     return lumlog_async() && lumlog_window(present);
 }
 
-void vkb_tex_lumbox_record(VkCommandBuffer cb, vkb_image *im, uint64_t present) {
+void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im, uint64_t present, uint64_t texture_serial) {
     int bgra = im->format == VK_FORMAT_B8G8R8A8_UNORM || im->format == VK_FORMAT_B8G8R8A8_SRGB;
     if (!bgra && im->format != VK_FORMAT_R8G8B8A8_UNORM && im->format != VK_FORMAT_R8G8B8A8_SRGB) return;
     if (im->depth != 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return;
 
-    lumlog_readback sample = {.present = present, .bgra = bgra};
+    lumlog_readback sample = {
+        .present = present, .bgra = bgra, .texture_serial = texture_serial, .image_serial = im->serial,
+        .width = im->width, .height = im->height, .format = im->format,
+    };
     VkBufferImageCopy copies[LUMBOX_COUNT];
     uint32_t bytes = 0;
     int count = lumlog_box_count(im->width, im->height);
@@ -2676,6 +2682,9 @@ void vkb_tex_lumbox_finish(int slot) {
             return;
         }
     }
+    VLOG("[lumbox-source] present %llu texture %llu image %llu %ux%u format %u",
+         (unsigned long long)sample->present, (unsigned long long)sample->texture_serial,
+         (unsigned long long)sample->image_serial, sample->width, sample->height, (unsigned)sample->format);
     for (uint32_t i = 0; i < sample->count; i++) {
         const uint32_t *box = sample->region[i].box;
         lumlog_print_box(sample->present, box, sample->pixels + sample->region[i].offset,
