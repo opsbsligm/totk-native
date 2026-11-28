@@ -411,6 +411,32 @@ def attribute_long_frames(frames, samples, threshold=50.0, top=4):
                 frames=rows)
 
 
+def scene_viewport(case):
+    """Inspect the center of the existing sample-boundary screenshots, outside their timing window."""
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        return {}
+    samples = {}
+    for point, world, ordinary in (
+        ('before', '03-world-before-sample.png', '04-before-sample.png'),
+        ('after', '04-world-after-sample.png', '05-after-sample.png'),
+    ):
+        screenshot = case / world if (case / world).is_file() else case / ordinary
+        if not screenshot.is_file():
+            continue
+        try:
+            gray = subprocess.check_output(
+                [ffmpeg, '-nostdin', '-v', 'error', '-i', str(screenshot), '-vf',
+                 'crop=iw/2:ih/2,format=gray', '-frames:v', '1', '-f', 'rawvideo', 'pipe:1'],
+                stderr=subprocess.PIPE, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if gray:
+            samples[point] = dict(file=screenshot.name, nonblack_fraction=1 - gray.count(0) / len(gray),
+                                  luma_sha256=hashlib.sha256(gray).hexdigest())
+    return samples
+
+
 def summarize(case):
     """Percentiles over the frames the verified sample window covers exclusively."""
     sampling = json.loads((case / 'sampling-report.json').read_text())
@@ -530,6 +556,14 @@ def summarize(case):
         summary['limits'].append(f'GPU timestamps available for {gpu_frames}/{len(frames)} sampled frames')
     if summary['long_frame_attribution'].get('attributed'):
         summary['limits'].append('long-frame thread attribution is per sample second: a candidate thread, not a cause')
+    viewport = scene_viewport(case)
+    summary['scene_viewport'] = viewport
+    if len(viewport) < 2:
+        summary['limits'].append('center viewport evidence incomplete at the sample boundaries')
+    if any(sample['nonblack_fraction'] < 0.005 for sample in viewport.values()):
+        summary['limits'].append('near-black center viewport at a sample boundary: visible gameplay unverified')
+    if len(viewport) == 2 and viewport['before']['luma_sha256'] == viewport['after']['luma_sha256']:
+        summary['limits'].append('center viewport matches in both boundary captures. Continuous motion remains unverified')
     (case / 'timing-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     return summary
 
