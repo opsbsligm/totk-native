@@ -2830,8 +2830,25 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
     vk.vkCmdPipelineBarrier2(cb, &di);
-    VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)im->width, (int32_t)im->height, 1}},
-                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)im->width, (int32_t)im->height, 1}}};
+    static int crop_copy = -1;
+    if (crop_copy < 0) {
+        const char *e = getenv("TOTK_VK_CROP_COPY");
+        crop_copy = e && strcmp(e, "1") == 0;
+    }
+    // The full-size screenshot readback needs valid pixels outside the visible rectangle as well.
+    VkRect2D copied = vkp_copy_rect(im->width, im->height, crop_copy && !shot_wanted ? crop : NULL);
+    static VkRect2D previous_copy;
+    if (lum_sample && (copied.offset.x != previous_copy.offset.x || copied.offset.y != previous_copy.offset.y ||
+                       copied.extent.width != previous_copy.extent.width ||
+                       copied.extent.height != previous_copy.extent.height)) {
+        VLOG("present copy region %d,%d %ux%u of %ux%u", copied.offset.x, copied.offset.y,
+             copied.extent.width, copied.extent.height, im->width, im->height);
+        previous_copy = copied;
+    }
+    VkOffset3D lo = {copied.offset.x, copied.offset.y, 0};
+    VkOffset3D hi = {lo.x + (int32_t)copied.extent.width, lo.y + (int32_t)copied.extent.height, 1};
+    VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {lo, hi},
+                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {lo, hi}};
     vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_NEAREST);
     b.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT; b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT; b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
