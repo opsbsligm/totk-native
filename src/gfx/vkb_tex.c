@@ -2523,20 +2523,20 @@ static int lumlog_box_count(uint32_t width, uint32_t height) {
 static void lumlog_print_box(uint64_t present, const uint32_t box[4], const uint8_t *data,
                              size_t row_bytes, int bgra) {
     uint32_t w = box[2], h = box[3];
-    double sum = 0;
+    uint64_t sum = 0;
     long long red = 0;
     uint64_t hash = 1469598103934665603ull;
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *pixel = data + y * row_bytes;
         for (uint32_t x = 0; x < w; x++, pixel += 4) {
-            sum += (pixel[0] + pixel[1] + pixel[2]) / 3.0;
+            sum += pixel[0] + pixel[1] + pixel[2];
             red += lumlog_is_red(pixel, bgra, 180);
             hash = lumlog_rgb_hash(hash, pixel, bgra);
         }
     }
     VLOG("[lumbox] present %llu box %u:%u:%u:%u mean %.4f red %lld hash %016llx",
          (unsigned long long)present, box[0], box[1], w, h,
-         sum / ((double)w * h * 255.0), red, (unsigned long long)hash);
+         sum / ((double)w * h * 3.0 * 255.0), red, (unsigned long long)hash);
 }
 
 // The recording thread owns a slot until submit. The retire thread reads its copy after the timeline wait,
@@ -2549,6 +2549,57 @@ typedef struct {
     struct { uint32_t box[4], offset; } region[LUMBOX_COUNT];
 } lumlog_readback;
 static lumlog_readback lumlog_slots[VKB_SLOTS];
+static VkBuffer lumlog_buffer;
+static VkDeviceMemory lumlog_memory;
+static uint8_t *lumlog_mapped;
+static int lumlog_coherent;
+
+static int lumlog_init_readback(void) {
+    static int initialized;
+    if (initialized) return lumlog_mapped != NULL;
+    initialized = 1;
+
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkBufferCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = (VkDeviceSize)VKB_SLOTS * LUMBOX_ASYNC_BYTES,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    if (vk.vkCreateBuffer(vkc.device, &info, NULL, &buffer) != VK_SUCCESS) goto fail;
+    VkMemoryRequirements req;
+    vk.vkGetBufferMemoryRequirements(vkc.device, buffer, &req);
+    const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t type = memory_type(req.memoryTypeBits, cached | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type != UINT32_MAX) {
+        lumlog_coherent = 1;
+    } else {
+        // Non-coherent invalidation must cover only the completed slot, not the copies still in flight.
+        if (LUMBOX_ASYNC_BYTES % vkc.props.limits.nonCoherentAtomSize) goto fail;
+        type = memory_type(req.memoryTypeBits, cached);
+        if (type == UINT32_MAX) goto fail;
+    }
+    VkMemoryAllocateInfo allocation = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = type,
+    };
+    vkb_mtag = MT_COPY_BACK;
+    if (vk.vkAllocateMemory(vkc.device, &allocation, NULL, &memory) != VK_SUCCESS) goto fail;
+    if (vk.vkBindBufferMemory(vkc.device, buffer, memory, 0) != VK_SUCCESS) goto fail;
+    void *mapped;
+    if (vk.vkMapMemory(vkc.device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) goto fail;
+    lumlog_buffer = buffer;
+    lumlog_memory = memory;
+    lumlog_mapped = mapped;
+    VLOG("[lumbox] readback buffer: cached host memory, %s", lumlog_coherent ? "coherent" : "non-coherent");
+    return 1;
+
+fail:
+    if (buffer) vk.vkDestroyBuffer(vkc.device, buffer, NULL);
+    if (memory) vk.vkFreeMemory(vkc.device, memory, NULL);
+    VLOG("[lumbox] cached host readback unavailable");
+    return 0;
+}
 
 int vkb_tex_lumbox_active(uint64_t present) {
     return lumlog_async() && lumlog_window(present);
@@ -2585,13 +2636,13 @@ void vkb_tex_lumbox_record(VkCommandBuffer cb, vkb_image *im, uint64_t present) 
         };
         bytes += size;
     }
-    if (!sample.count) return;
+    if (!sample.count || !lumlog_init_readback()) return;
 
-    VkBuffer buffer;
-    VkDeviceSize offset;
-    sample.pixels = vkb_ring_alloc(bytes, 16, &buffer, &offset);
+    int slot = vkb_slot();
+    VkDeviceSize offset = (VkDeviceSize)slot * LUMBOX_ASYNC_BYTES;
+    sample.pixels = lumlog_mapped + offset;
     for (uint32_t i = 0; i < sample.count; i++) copies[i].bufferOffset += offset;
-    vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, sample.count, copies);
+    vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, lumlog_buffer, sample.count, copies);
     VkBufferMemoryBarrier2 ready = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -2600,18 +2651,31 @@ void vkb_tex_lumbox_record(VkCommandBuffer cb, vkb_image *im, uint64_t present) 
         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = buffer, .offset = offset, .size = bytes,
+        .buffer = lumlog_buffer, .offset = offset, .size = bytes,
     };
     VkDependencyInfo barrier = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &ready,
     };
     vk.vkCmdPipelineBarrier2(cb, &barrier);
-    lumlog_slots[vkb_slot()] = sample;
+    lumlog_slots[slot] = sample;
 }
 
 void vkb_tex_lumbox_finish(int slot) {
     lumlog_readback *sample = &lumlog_slots[slot];
+    if (!sample->count) return;
+    if (!lumlog_coherent) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = lumlog_memory,
+            .offset = (VkDeviceSize)slot * LUMBOX_ASYNC_BYTES,
+            .size = LUMBOX_ASYNC_BYTES,
+        };
+        if (vk.vkInvalidateMappedMemoryRanges(vkc.device, 1, &range) != VK_SUCCESS) {
+            sample->count = 0;
+            return;
+        }
+    }
     for (uint32_t i = 0; i < sample->count; i++) {
         const uint32_t *box = sample->region[i].box;
         lumlog_print_box(sample->present, box, sample->pixels + sample->region[i].offset,
