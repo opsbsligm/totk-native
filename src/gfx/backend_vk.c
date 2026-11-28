@@ -1705,6 +1705,7 @@ static void *retire_thread(void *unused) {
         pc_writeback(j->fence);
         run_posts(j->ops, j->n);
         cpend_done(j->fence);
+        vkb_tex_lumbox_finish(j->slot);
         complete(j->fence);
         dead_reap(j->fence);
         free(j->ops);
@@ -2817,7 +2818,11 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     if (slot < 0) return n;   // the window is behind: this frame is dropped
     mtl_sub_begin();
     VkCommandBuffer cb = vkb_cmd();
-    vkb_image_use(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    int lum_sample = vkb_tex_lumbox_active(n);
+    VkPipelineStageFlags2 image_reads = VK_PIPELINE_STAGE_2_BLIT_BIT;
+    if (lum_sample) image_reads |= VK_PIPELINE_STAGE_2_COPY_BIT;
+    vkb_image_use(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image_reads, VK_ACCESS_2_TRANSFER_READ_BIT);
+    if (lum_sample) vkb_tex_lumbox_record(cb, im, n);
     VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
         .dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

@@ -1844,6 +1844,8 @@ static void samemem_report(uint64_t present) {
 
 // TOTK_LUMLOG=<present>:<count> or world:<count>: the mean of the presented image for count presents from the
 // requested frame or after a run of gameplay-sized frames. Waits for the GPU at each sampled present.
+// TOTK_LUMBOX_ASYNC=1: copy only the requested boxes in the present command, then read them on retirement.
+// This mode emits box rows only and does not run the synchronous image or auxiliary buffer dumps.
 // TOTK_LUMGRID=<cols>x<rows>: within those presents, one more line with the mean of each cell. The corner marks the game
 // draws itself (its hearts and equipment slots, 56 px of a 1280x800 frame) move less than a whole-image mean can show:
 // measured, a frame whose top-left corner visibly changed moved the whole-image mean by 0.0006 of 255 (2026-11-26), so
@@ -1946,6 +1948,22 @@ static void memlog(uint64_t present) {
     }
 }
 
+enum { LUMBOX_COUNT = 4, LUMBOX_ASYNC_BYTES = 256 * 1024 };
+static uint32_t lumlog_boxes[LUMBOX_COUNT][4];
+
+static int lumlog_box_count(uint32_t width, uint32_t height);
+static void lumlog_print_box(uint64_t present, const uint32_t box[4], const uint8_t *data,
+                             size_t row_bytes, int bgra);
+
+static int lumlog_async(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *option = getenv("TOTK_LUMBOX_ASYNC");
+        enabled = option && !strcmp(option, "1");
+    }
+    return enabled;
+}
+
 void vkb_tex_dump(const char *dir);
 static int lumlog_read_number(const char **option, uint64_t *value) {
     const char *p = *option;
@@ -2011,9 +2029,14 @@ static int lumlog_box_fits(const uint32_t box[4], uint32_t width, uint32_t heigh
            box[2] <= width - box[0] && box[3] <= height - box[1];
 }
 
+static uint32_t lumlog_box_bytes(const uint32_t box[4], uint32_t available) {
+    uint64_t pixels = (uint64_t)box[2] * box[3];
+    return pixels <= available / 4 ? (uint32_t)pixels * 4 : 0;
+}
+
 void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
     samemem_report(present);
-    if (!lumlog_window(present)) return;
+    if (lumlog_async() || !lumlog_window(present)) return;
     texlog(present);
     vkb_image *im = vkb_image_of(t);
     if (!im) return;
@@ -2065,47 +2088,12 @@ void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
         // screen, so a 60px HUD mark that alternates between two frames hid inside it; the hash says whether a region
         // is byte-identical to an earlier frame (A,B,A,B: the game memory kept an old copy while the image moved on).
         {
-            static int nb = -1;
-            static uint32_t box[4][4];
-            if (nb < 0) {
-                const char *e = getenv("TOTK_LUMBOX");
-                nb = 0;
-                while (e && nb < 4) {
-                    const char *part = e;
-                    char *end;
-                    uint32_t v[4];
-                    int valid = 1;
-                    for (int c = 0; c < 4; c++) {
-                        unsigned long value = strtoul(part, &end, 10);
-                        uint32_t bound = (c & 1) ? im->height : im->width;
-                        if (*part < '0' || *part > '9' || value > bound ||
-                            (c < 3 ? *end != ':' : (*end && *end != ','))) { valid = 0; break; }
-                        v[c] = (uint32_t)value;
-                        part = end + (c < 3);
-                    }
-                    if (valid && lumlog_box_fits(v, im->width, im->height))
-                        memcpy(box[nb++], v, sizeof v);
-                    e = strchr(e, ',');
-                    if (e) e++;
-                }
-            }
-            for (int b = 0; b < nb; b++) {
-                if (!lumlog_box_fits(box[b], im->width, im->height)) continue;
-                const uint32_t x0 = box[b][0], y0 = box[b][1], w = box[b][2], h = box[b][3];
-                double s = 0;
-                long long nr = 0, np = 0;
-                uint64_t hash = 1469598103934665603ull;
-                for (uint32_t y = 0; y < h; y++) {
-                    const uint8_t *row = px + ((size_t)(y0 + y) * im->width + x0) * 4;
-                    for (uint32_t x = 0; x < w; x++, np++) {
-                        s += (row[0] + row[1] + row[2]) / 3.0;
-                        if (lumlog_is_red(row, bgra, 180)) nr++;
-                        hash = lumlog_rgb_hash(hash, row, bgra);
-                        row += 4;
-                    }
-                }
-                VLOG("[lumbox] present %llu box %u:%u:%u:%u mean %.4f red %lld hash %016llx", (unsigned long long)present,
-                     x0, y0, w, h, np ? s / np / 255.0 : 0.0, nr, (unsigned long long)hash);
+            int count = lumlog_box_count(im->width, im->height);
+            for (int b = 0; b < count; b++) {
+                const uint32_t *box = lumlog_boxes[b];
+                if (!lumlog_box_fits(box, im->width, im->height)) continue;
+                size_t stride = (size_t)im->width * 4;
+                lumlog_print_box(present, box, px + box[1] * stride + (size_t)box[0] * 4, stride, bgra);
             }
         }
     }
@@ -2504,6 +2492,132 @@ void vkb_tex_vcheck_run(void) {
     VLOG("[vcheck] %d of those textures have all-zero game memory", zero);
     g_nvt = 0;
     pthread_mutex_unlock(&g_vt_mu);
+}
+
+static int lumlog_box_count(uint32_t width, uint32_t height) {
+    static int count = -1;
+    if (count >= 0) return count;
+    const char *entry = getenv("TOTK_LUMBOX");
+    count = 0;
+    while (entry && count < LUMBOX_COUNT) {
+        const char *part = entry;
+        uint32_t box[4];
+        int valid = 1;
+        for (int i = 0; i < 4; i++) {
+            char *end;
+            unsigned long value = strtoul(part, &end, 10);
+            uint32_t bound = (i & 1) ? height : width;
+            if (*part < '0' || *part > '9' || value > bound ||
+                (i < 3 ? *end != ':' : (*end && *end != ','))) { valid = 0; break; }
+            box[i] = (uint32_t)value;
+            part = end + (i < 3);
+        }
+        if (valid && lumlog_box_fits(box, width, height))
+            memcpy(lumlog_boxes[count++], box, sizeof box);
+        entry = strchr(entry, ',');
+        if (entry) entry++;
+    }
+    return count;
+}
+
+static void lumlog_print_box(uint64_t present, const uint32_t box[4], const uint8_t *data,
+                             size_t row_bytes, int bgra) {
+    uint32_t w = box[2], h = box[3];
+    double sum = 0;
+    long long red = 0;
+    uint64_t hash = 1469598103934665603ull;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *pixel = data + y * row_bytes;
+        for (uint32_t x = 0; x < w; x++, pixel += 4) {
+            sum += (pixel[0] + pixel[1] + pixel[2]) / 3.0;
+            red += lumlog_is_red(pixel, bgra, 180);
+            hash = lumlog_rgb_hash(hash, pixel, bgra);
+        }
+    }
+    VLOG("[lumbox] present %llu box %u:%u:%u:%u mean %.4f red %lld hash %016llx",
+         (unsigned long long)present, box[0], box[1], w, h,
+         sum / ((double)w * h * 255.0), red, (unsigned long long)hash);
+}
+
+// The recording thread owns a slot until submit. The retire thread reads its copy after the timeline wait,
+// before complete() makes the ring memory available to the next recording.
+typedef struct {
+    const uint8_t *pixels;
+    uint64_t present;
+    uint32_t count;
+    int bgra;
+    struct { uint32_t box[4], offset; } region[LUMBOX_COUNT];
+} lumlog_readback;
+static lumlog_readback lumlog_slots[VKB_SLOTS];
+
+int vkb_tex_lumbox_active(uint64_t present) {
+    return lumlog_async() && lumlog_window(present);
+}
+
+void vkb_tex_lumbox_record(VkCommandBuffer cb, vkb_image *im, uint64_t present) {
+    int bgra = im->format == VK_FORMAT_B8G8R8A8_UNORM || im->format == VK_FORMAT_B8G8R8A8_SRGB;
+    if (!bgra && im->format != VK_FORMAT_R8G8B8A8_UNORM && im->format != VK_FORMAT_R8G8B8A8_SRGB) return;
+    if (im->depth != 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return;
+
+    lumlog_readback sample = {.present = present, .bgra = bgra};
+    VkBufferImageCopy copies[LUMBOX_COUNT];
+    uint32_t bytes = 0;
+    int count = lumlog_box_count(im->width, im->height);
+    for (int i = 0; i < count; i++) {
+        const uint32_t *box = lumlog_boxes[i];
+        if (!lumlog_box_fits(box, im->width, im->height)) continue;
+        uint32_t size = lumlog_box_bytes(box, LUMBOX_ASYNC_BYTES - bytes);
+        if (!size) {
+            static int warned;
+            if (!warned) {
+                warned = 1;
+                VLOG("[lumbox] skipping a box outside the 256 KiB per-present budget");
+            }
+            continue;
+        }
+        uint32_t pos = sample.count++;
+        memcpy(sample.region[pos].box, box, sizeof sample.region[pos].box);
+        sample.region[pos].offset = bytes;
+        copies[pos] = (VkBufferImageCopy){
+            .bufferOffset = bytes, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageOffset = {(int32_t)box[0], (int32_t)box[1], 0},
+            .imageExtent = {box[2], box[3], 1},
+        };
+        bytes += size;
+    }
+    if (!sample.count) return;
+
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    sample.pixels = vkb_ring_alloc(bytes, 16, &buffer, &offset);
+    for (uint32_t i = 0; i < sample.count; i++) copies[i].bufferOffset += offset;
+    vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, sample.count, copies);
+    VkBufferMemoryBarrier2 ready = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+        .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = buffer, .offset = offset, .size = bytes,
+    };
+    VkDependencyInfo barrier = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &ready,
+    };
+    vk.vkCmdPipelineBarrier2(cb, &barrier);
+    lumlog_slots[vkb_slot()] = sample;
+}
+
+void vkb_tex_lumbox_finish(int slot) {
+    lumlog_readback *sample = &lumlog_slots[slot];
+    for (uint32_t i = 0; i < sample->count; i++) {
+        const uint32_t *box = sample->region[i].box;
+        lumlog_print_box(sample->present, box, sample->pixels + sample->region[i].offset,
+                         (size_t)box[2] * 4, sample->bgra);
+    }
+    sample->count = 0;
 }
 
 void vkb_tex_dump(const char *dir) {

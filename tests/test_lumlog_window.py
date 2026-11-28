@@ -43,6 +43,10 @@ int main(int argc, char **argv) {
     assert(!lumlog_box_fits(box, 1200, 720));
     assert(!lumlog_box_fits(box, 1280, 650));
     assert(!lumlog_box_fits(box, 640, 360));
+    assert(lumlog_box_bytes(box, 30000) == 30000);
+    assert(lumlog_box_bytes(box, 29999) == 0);
+    const uint32_t huge[] = {0, 0, UINT32_MAX, UINT32_MAX};
+    assert(lumlog_box_bytes(huge, 256 * 1024) == 0);
     for (uint64_t present = 1; present <= 240; ++present) {
         if ((present >= 101 && present <= 140) || present >= 142)
             draws += 7000;
