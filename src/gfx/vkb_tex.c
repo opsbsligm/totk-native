@@ -674,7 +674,10 @@ VkImageView vkb_view(vkb_image *im, const view_t *v, int attachment, int view_ty
     entry *e = (entry *)im;   // im is the first member
     uint8_t key[17] = {0};
     if (v) memcpy(key, v, 16);
-    key[16] = (uint8_t)(attachment ? 0xFF : view_type + 1);
+    // Framebuffer and storage views have different Vulkan usage and may use different formats.
+    if (attachment == 1) key[16] = 0xFF;
+    else if (attachment == 2) key[16] = 0xFE;
+    else key[16] = (uint8_t)(view_type + 1);
     // Recording threads look views up without a lock: entries are only appended (a full table takes no more), each
     // published by the count after it is written.
     int nv = __atomic_load_n(&e->nviews, __ATOMIC_ACQUIRE);
