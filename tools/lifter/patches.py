@@ -1,7 +1,7 @@
 """Per-instruction replacements applied by gen.py: guest address -> function(gen, addr) returning C code.
 
 Every patch checks the original instruction word first, so lifting another game version (or a different build)
-fails loudly instead of changing the wrong code. Runtime switches live in src/gfx/nvn/hle_nvn.c.
+fails loudly instead of changing the wrong code.
 """
 
 
@@ -38,7 +38,17 @@ def drs_scale(gen, addr):
             'c->x[23] = s ? s : 0x3f800000u; }')
 
 
+def guest_worker_handoff(gen, addr):
+    """Preserve the branch condition and allow host preemption only when the worker takes the back edge."""
+    expect(gen, addr, 0x54ffcc41, 'guest_worker_handoff')
+    insn = gen.lift(addr)
+    if insn.kind != 'bcond' or insn.target != 0x8005ab330:
+        raise SystemExit(f'guest worker back edge at {addr:#x} did not decode as expected')
+    return (f'if ({insn.cond}) {{ extern void runtime_guest_worker_handoff(void); '
+            f'runtime_guest_worker_handoff(); goto L_{insn.target:x}; }}')
+
 PATCHES = {
     0x8005843e0: drs_off,
     0x800584c44: drs_scale,
+    0x8005ab9a8: guest_worker_handoff,
 }
