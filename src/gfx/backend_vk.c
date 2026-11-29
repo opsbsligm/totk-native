@@ -129,22 +129,19 @@ static uint32_t memory_type(uint32_t bits) {
     return UINT32_MAX;
 }
 
-// Commands recorded per frame (the present log line every 300 presents): barriers with their image layout changes and
-// render passes begun. Counted by wrapping the two functions once the device exists.
+// Game commands recorded per frame: barriers with their image layout changes, and rendering begun by pass_begin.
 static PFN_vkCmdPipelineBarrier2 g_real_barrier;
-static PFN_vkCmdBeginRendering g_real_begin;
 static vkb_cnt g_n_barriers, g_n_img_barriers, g_n_passes;
+static _Atomic uint64_t g_timing_passes, g_timing_draws;
 static uint64_t g_parts;
 _Atomic uint64_t vkb_lock_wait_ns[LK_COUNT], vkb_lock_waits[LK_COUNT], vkb_step_ns[PK_COUNT], vkb_step_n[PK_COUNT];
 static void VKAPI_CALL count_barrier(VkCommandBuffer cb, const VkDependencyInfo *d) {
     vkb_cnt_add(g_n_barriers, 1); vkb_cnt_add(g_n_img_barriers, d->imageMemoryBarrierCount);
     g_real_barrier(cb, d);
 }
-static void VKAPI_CALL count_begin(VkCommandBuffer cb, const VkRenderingInfo *r) { vkb_cnt_add(g_n_passes, 1); g_real_begin(cb, r); }
-
 void mtl_stats(uint64_t *passes, uint64_t *draws) {
-    *passes = vkb_cnt_sum(g_n_passes);
-    *draws = vkb_draw_count();
+    *passes = atomic_load_explicit(&g_timing_passes, memory_order_relaxed);
+    *draws = atomic_load_explicit(&g_timing_draws, memory_order_relaxed);
 }
 
 // Memory allocated through Vulkan (the memory log line every 300 presents), by kind: device-local (video memory),
@@ -281,7 +278,6 @@ static void backend_init(void) {
         if (ok) retire_start();
         if (ok) {
             g_real_barrier = vk.vkCmdPipelineBarrier2; vk.vkCmdPipelineBarrier2 = count_barrier;
-            g_real_begin = vk.vkCmdBeginRendering; vk.vkCmdBeginRendering = count_begin;
             g_real_alloc = vk.vkAllocateMemory; vk.vkAllocateMemory = count_alloc;
             g_real_free = vk.vkFreeMemory; vk.vkFreeMemory = count_free;
         }
@@ -2267,6 +2263,7 @@ static int pass_begin(VkExtent2D bare, uint32_t fb) {
     vkb_checkpoint("begin pass", NULL, NULL);
     pp_begin(cb, g_pass_extent);
     vk.vkCmdBeginRendering(cb, &ri);
+    vkb_cnt_add(g_n_passes, 1);
     g_in_pass = 1;
     return 1;
 }
@@ -2656,6 +2653,11 @@ void vkb_dump_request(void) {
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     (void)period_s;
     uint64_t n = atomic_fetch_add(&g_ticket, 1) + 1;
+    // Replay joins the recording workers before present. Publish cumulative telemetry for the game thread.
+    // Each counter is sampled independently, and an asynchronous present may be one or more frames behind.
+    uint64_t passes = vkb_cnt_sum(g_n_passes);
+    atomic_store_explicit(&g_timing_passes, passes, memory_order_relaxed);
+    atomic_store_explicit(&g_timing_draws, vkb_draw_count(), memory_order_relaxed);
     if (dm_stats() && (n == 1 || n % 300 == 0)) {
         uint64_t sl, sm;
         vkb_shader_stats(&sl, &sm);
@@ -2740,7 +2742,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
                  (double)(im_made - pm) / f, (double)(im_shared - psh) / f, (double)(im_back - ptb) / f);
             pm = im_made; psh = im_shared; ptb = im_back;
             VLOG("per frame: %.0f draws, %.0f render passes, %.0f barriers (%.0f image layout changes), %.1f extra GPU submissions", (double)(dn - pd) / f,
-                 (double)(vkb_cnt_sum(g_n_passes) - pp) / f, (double)(vkb_cnt_sum(g_n_barriers) - pb) / f,
+                 (double)(passes - pp) / f, (double)(vkb_cnt_sum(g_n_barriers) - pb) / f,
                  (double)(vkb_cnt_sum(g_n_img_barriers) - pi) / f, (double)(g_parts - pparts) / f);
             pparts = g_parts;
             static const char *const why[PE_COUNT] = {"other", "set targets", "game barrier", "buffer copy", "uniform update", "texture clear",
@@ -2761,7 +2763,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
                 p_skip = g_updates_skipped;
             }
         }
-        pb = vkb_cnt_sum(g_n_barriers); pi = vkb_cnt_sum(g_n_img_barriers); pp = vkb_cnt_sum(g_n_passes); pd = dn; pn = n;
+        pb = vkb_cnt_sum(g_n_barriers); pi = vkb_cnt_sum(g_n_img_barriers); pp = passes; pd = dn; pn = n;
     }
     vkb_tex_snap_flush();
     vkb_tex_lumlog(t, n);
