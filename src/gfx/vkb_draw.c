@@ -212,15 +212,20 @@ static __thread struct {
     const char *bad_key;   // the unsupported shader of a program that cannot be drawn (audit)
     int64_t copy_stride;
 } S;   // this recording thread's (vkb_mt.c gives each chunk the state at its start)
+static __thread int g_dynamic_dirty;
 
 void vkb_state_reset(void) {
+    g_dynamic_dirty = 1;
     memset(&S, 0, sizeof S);
     for (int f = 0; f < 2; f++) { S.stencil[f].value_mask = 0xFF; S.stencil[f].write_mask = 0xFF; }
     S.chmask.mask = 0xFFFFFFFF;
 }
 size_t vkb_state_size(void) { return sizeof S; }
 void vkb_state_save(void *dst) { memcpy(dst, &S, sizeof S); }
-void vkb_state_load(const void *src) { memcpy(&S, src, sizeof S); }
+void vkb_state_load(const void *src) {
+    memcpy(&S, src, sizeof S);
+    g_dynamic_dirty = 1;
+}
 
 void vkb_state(uint32_t op, const uint8_t *a) {
     switch (op) {
@@ -231,6 +236,7 @@ void vkb_state(uint32_t op, const uint8_t *a) {
         break;
     }
     case OP_BIND_STATE: {
+        g_dynamic_dirty = 1;
         const p_bind_state *b = (const p_bind_state *)a;
         switch (b->kind) {
         case 0: { blend_st s; memcpy(&s, b->bytes, sizeof s); S.blend[s.target & 7] = s; S.has_blend[s.target & 7] = 1; break; }
@@ -243,14 +249,16 @@ void vkb_state(uint32_t op, const uint8_t *a) {
         break;
     }
     case OP_VIEWPORTS: {
+        g_dynamic_dirty = 1;
         const p_viewports *v = (const p_viewports *)a;
         for (int i = 0; i < v->n && v->first + i < 16; i++) memcpy(S.vp[v->first + i], v->v[i], sizeof S.vp[0]);
         if (v->first + v->n > S.nvp) S.nvp = v->first + v->n > 16 ? 16 : v->first + v->n;
         break;
     }
-    case OP_SCISSOR: memcpy(&S.sc, a, sizeof S.sc); S.has_sc = 1; break;
-    case OP_DEPTH_RANGE: { const p_depth_range *d = (const p_depth_range *)a; S.dr[0] = d->n; S.dr[1] = d->f; S.has_dr = 1; break; }
+    case OP_SCISSOR: g_dynamic_dirty = 1; memcpy(&S.sc, a, sizeof S.sc); S.has_sc = 1; break;
+    case OP_DEPTH_RANGE: { const p_depth_range *d = (const p_depth_range *)a; g_dynamic_dirty = 1; S.dr[0] = d->n; S.dr[1] = d->f; S.has_dr = 1; break; }
     case OP_STENCIL: {
+        g_dynamic_dirty = 1;
         const p_stencil *s = (const p_stencil *)a;
         for (int f = 0; f < 2; f++) {
             if (!(s->face & (1 << f))) continue;
@@ -260,8 +268,8 @@ void vkb_state(uint32_t op, const uint8_t *a) {
         }
         break;
     }
-    case OP_POLY_OFFSET: memcpy(&S.po, a, sizeof S.po); break;
-    case OP_BLEND_COLOR: memcpy(S.blend_color, a, sizeof S.blend_color); break;
+    case OP_POLY_OFFSET: g_dynamic_dirty = 1; memcpy(&S.po, a, sizeof S.po); break;
+    case OP_BLEND_COLOR: g_dynamic_dirty = 1; memcpy(S.blend_color, a, sizeof S.blend_color); break;
     case OP_BIND_VATTR: {
         const p_bind_vattr *v = (const p_bind_vattr *)a;
         for (int i = 0; i < v->n && v->first + i < 16; i++) S.vattr[v->first + i] = v->st[i];
@@ -289,9 +297,9 @@ void vkb_state(uint32_t op, const uint8_t *a) {
         for (int i = 0; i < b->n && b->first + i < max; i++) dst[b->first + i] = b->h[i];
         break;
     }
-    case OP_DEPTH_CLAMP: S.depth_clamp = ((const p_flag *)a)->value; break;
-    case OP_RASTER_DISCARD: S.raster_discard = ((const p_flag *)a)->value; break;
-    case OP_PRIM_RESTART: S.prim_restart = ((const p_flag *)a)->value; break;
+    case OP_DEPTH_CLAMP: g_dynamic_dirty = 1; S.depth_clamp = ((const p_flag *)a)->value; break;
+    case OP_RASTER_DISCARD: g_dynamic_dirty = 1; S.raster_discard = ((const p_flag *)a)->value; break;
+    case OP_PRIM_RESTART: g_dynamic_dirty = 1; S.prim_restart = ((const p_flag *)a)->value; break;
     case OP_COPY_STRIDE: S.copy_stride = ((const p_copy_stride *)a)->stride; break;
     default: break;
     }
@@ -1177,7 +1185,7 @@ static VkStencilOp stencil_op(uint32_t o) { return o >= 1 && o <= 8 ? (VkStencil
 // passes do not reset them): a value equal to the one recorded last in this submission is not recorded again. Every draw
 // used to record ~45 state commands, the shaders and the vertex input; on the Great Sky Island (~6000 draws a frame) the
 // driver's share of recording was ~60 % of the replay thread (2026-10-24).
-static vkb_cnt g_dc_hits, g_dc_calls, g_local_barriers;
+static vkb_cnt g_dc_hits, g_dc_calls, g_local_barriers, g_dynamic_reused;
 static int dyn(int k, const void *v, size_t n) {   // 1: record it (changed since the last time in this command buffer)
     if (B->dc.rec != g_rec) { memset(B->dc.valid, 0, sizeof B->dc.valid); B->dc.rec = g_rec; }
     vkb_cnt_add(g_dc_calls, 1);
@@ -1190,7 +1198,45 @@ static int dyn(int k, const void *v, size_t n) {   // 1: record it (changed sinc
 }
 #define DYN(k, T, val, call) do { T v_ = (val); if (dyn(k, &v_, sizeof v_)) call; } while (0)
 
+// The per-command cache still handles draws that changed only part of the state.
+// A new recording, restored guest state, or changed render targets or topology needs a full check.
+static int dynamic_state_reused(int ncolor, VkExtent2D ext, VkPrimitiveTopology topo) {
+    static __thread struct {
+        uint64_t rec;
+        VkExtent2D extent;
+        VkPrimitiveTopology topology;
+        int colors;
+    } state;
+    static __thread int recheck = -1;
+    if (recheck < 0) {
+        const char *value = getenv("TOTK_VK_DYNAMIC_RECHECK");
+        recheck = value && *value && *value != '0';
+    }
+    if (recheck || no_cache()) {
+        g_dynamic_dirty = 1;
+        return 0;
+    }
+    if (!g_dynamic_dirty && g_rec && state.rec == g_rec && state.colors == ncolor &&
+        state.extent.width == ext.width && state.extent.height == ext.height && state.topology == topo)
+        return 1;
+    state.rec = g_rec;
+    state.extent = ext;
+    state.topology = topo;
+    state.colors = ncolor;
+    g_dynamic_dirty = 0;
+    return 0;
+}
+
 static void set_dynamic_state(VkCommandBuffer cb, int ncolor, VkExtent2D ext, VkPrimitiveTopology topo) {
+    // The depth diagnostic depends on the current fragment shader as well as stored render state.
+    static __thread const char *depth_override;
+    static __thread int initialized;
+    if (!initialized) { depth_override = getenv("TOTK_VK_DEPTH_ALWAYS"); initialized = 1; }
+    if ((!depth_override || !*depth_override) && dynamic_state_reused(ncolor, ext, topo)) {
+        vkb_cnt_add(g_dynamic_reused, 1);
+        return;
+    }
+
     // viewports (TOTK uses the upper-left window origin, as Vulkan) and the depth range
     VkViewport vps[16];
     int nvp = S.nvp ? S.nvp : 1;
@@ -1239,11 +1285,8 @@ static void set_dynamic_state(VkCommandBuffer cb, int ncolor, VkExtent2D ext, Vk
     DYN(D_DT, VkBool32, S.has_ds && d->dt, vk.vkCmdSetDepthTestEnable(cb, v_));
     DYN(D_DW, VkBool32, S.has_ds && d->dw, vk.vkCmdSetDepthWriteEnable(cb, v_));
     VkCompareOp dcmp = compare(d->df, VK_COMPARE_OP_LESS);
-    {   // TOTK_VK_DEPTH_ALWAYS=<fragment shader key prefix>,...: those draws pass the depth test (development experiment)
-        static const char *list;
-        static int init;
-        if (!init) { init = 1; list = getenv("TOTK_VK_DEPTH_ALWAYS"); }
-        for (const char *p = list; p && *p && S.sh[1] && S.sh[1]->key;) {
+    {   // TOTK_VK_DEPTH_ALWAYS=<fragment shader key prefix>,...: those draws pass the depth test
+        for (const char *p = depth_override; p && *p && S.sh[1] && S.sh[1]->key;) {
             size_t n = strcspn(p, ",");
             if (n && !strncmp(S.sh[1]->key, p, n)) dcmp = VK_COMPARE_OP_ALWAYS;
             p += n + (p[n] == ',');
@@ -1532,10 +1575,10 @@ void vkb_draw_stats(uint64_t *draws, uint64_t *skipped) {
     uint64_t dc_calls = vkb_cnt_sum(g_dc_calls), dc_hits = vkb_cnt_sum(g_dc_hits);
     uint64_t gets = 0, hits = 0;
     if (vkb_db_on()) vkb_db_stats(&gets, &hits);
-    if (dc_calls) VLOG("recording caches: state %.0f %% not recorded again, descriptor sets %llu made / %llu reused (descriptor bytes: %llu from the driver, %llu cached), mirrors %llu made / %llu sent back early, barriers inside passes %llu",
+    if (dc_calls) VLOG("recording caches: state %.0f %% not recorded again, descriptor sets %llu made / %llu reused (descriptor bytes: %llu from the driver, %llu cached), mirrors %llu made / %llu sent back early, barriers inside passes %llu, dynamic groups reused %llu",
                        100.0 * (double)dc_hits / (double)dc_calls, (unsigned long long)vkb_cnt_sum(g_sets_new), (unsigned long long)vkb_cnt_sum(g_sets_reused),
                        (unsigned long long)gets, (unsigned long long)hits, (unsigned long long)g_mirrors_made, (unsigned long long)g_mirrors_evicted,
-                       (unsigned long long)vkb_cnt_sum(g_local_barriers));
+                       (unsigned long long)vkb_cnt_sum(g_local_barriers), (unsigned long long)vkb_cnt_sum(g_dynamic_reused));
     *skipped = sk[0] + sk[1] + sk[2] + sk[3];
     static uint64_t said;
     if (*skipped && *draws + *skipped >= said * 2) {
