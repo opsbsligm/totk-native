@@ -30,6 +30,7 @@
 #include "ipc.h"
 #include <errno.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,7 +69,8 @@ typedef struct thr {
     uint64_t nsvc;             // SVC 次数（现场导出用） | SVC count (for the state dump)
     uint32_t qos;
     int cur_core;              // virtual core held while running guest code, -1 while blocked / not started
-    int preempt;               // a higher-priority thread waits for this thread's core
+    _Atomic int preempt;       // a higher-priority thread waits for this thread's core
+    int checkpoint_core;       // virtual core + 1 while a guest checkpoint is suspended
     uint64_t cseq, core_since; struct thr *cnext;
     uint32_t wh[4]; int nwh;   // handles of the current WaitSynchronization (state dump)
     int last_hle;              // 1 + wrapper index of the last host call made while "hletrace" was on (state dump)
@@ -139,7 +141,9 @@ static thr_t *g_core_owner[NCORE];
 static thr_t *g_core_wait;
 static int g_cores_on = -1;
 static int cores_enabled(void) { if (g_cores_on < 0) g_cores_on = getenv("TOTK_FREE_CORES") ? 0 : 1; return g_cores_on; }
-static int core_allowed(const thr_t *t, int c) { return (int)((t->mask >> c) & 1); }
+static int core_allowed(const thr_t *t, int c) {
+    return (!t->checkpoint_core || t->checkpoint_core == c + 1) && ((t->mask >> c) & 1);
+}
 static void core_grant(int c) {   // holding G: give free core c to the best waiter
     thr_t *b = NULL, **bp = NULL;
     for (thr_t **p = &g_core_wait; *p; p = &(*p)->cnext)
@@ -178,6 +182,44 @@ void runtime_core_checkpoint(void) {
     thr_t *t = me_or_null(); if (!t || !t->preempt) return;
     pthread_mutex_lock(&G); t->preempt = 0; core_put(t); core_take(t); pthread_mutex_unlock(&G);
 }
+// The worker also has a preemption point on its checked 1.4.3 loop back edge.
+static pthread_once_t g_worker_handoff_once = PTHREAD_ONCE_INIT;
+static int g_worker_handoff_enabled;
+static _Atomic uint64_t g_worker_handoffs;
+
+static void configure_worker_handoff(void) {
+    const char *value = getenv("TOTK_GUEST_WORKER_HANDOFF");
+    g_worker_handoff_enabled = value && !strcmp(value, "1");
+}
+
+uint64_t runtime_guest_worker_handoff_count(void) {
+    return atomic_load_explicit(&g_worker_handoffs, memory_order_relaxed);
+}
+
+void runtime_guest_worker_handoff(void) {
+    pthread_once(&g_worker_handoff_once, configure_worker_handoff);
+    if (!g_worker_handoff_enabled) return;
+    thr_t *t = me_or_null();
+    if (!t || !atomic_load_explicit(&t->preempt, memory_order_relaxed)) return;
+
+    pthread_mutex_lock(&G);
+    const int core = t->cur_core;
+    if (core >= 0 && t->prio == 56) {
+        t->preempt = 0;
+        for (thr_t *waiter = g_core_wait; waiter; waiter = waiter->cnext) {
+            if (waiter->prio >= t->prio || !core_allowed(waiter, core)) continue;
+            atomic_fetch_add_explicit(&g_worker_handoffs, 1, memory_order_relaxed);
+            // The worker may still refer to per-core data while it is suspended.
+            t->checkpoint_core = core + 1;
+            core_put(t);
+            core_take(t);
+            t->checkpoint_core = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&G);
+}
+
 int runtime_current_core(void) { thr_t *t = me_or_null(); return t ? (t->cur_core >= 0 ? t->cur_core : t->core) : -1; }
 
 static int64_t block(thr_t *t,int kind,int64_t ns) {
@@ -399,6 +441,12 @@ int svc_thread(int num, uint64_t *regs) {
     case 0x0F: {  // SetThreadCoreMask(w0, w1 理想核, x2 掩码)：-1 = 用进程缺省、-2/-3 = 不改理想核；宿主只记账 | SetThreadCoreMask(w0, w1 ideal core, x2 mask): -1 = use the process default, -2/-3 = leave the ideal core unchanged; the host only keeps the bookkeeping
         pthread_mutex_lock(&G);thr_t *t = h_get((uint32_t)regs[0], O_THREAD);
         if (t) { int c = (int)regs[1]; if (c >= 0) t->core = c; else if (c == -1) t->core = 0; if (regs[2]) t->mask = regs[2];
+                 if (t->checkpoint_core && !(t->mask & (1ull << (t->checkpoint_core - 1)))) {
+                     // An explicit guest affinity change supersedes the checkpoint's old core.
+                     t->checkpoint_core = 0;
+                     for (int i = 0; i < NCORE; i++)
+                         if (!g_core_owner[i] && core_allowed(t, i)) core_grant(i);
+                 }
                  if (t == cur() && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) { core_put(t); core_take(t); } }   // migrate off a core no longer allowed
         regs[0] = t ? 0 : R_BAD_HANDLE;pthread_mutex_unlock(&G); return 1;
     }
