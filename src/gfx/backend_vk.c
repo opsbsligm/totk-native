@@ -2200,7 +2200,8 @@ static int pass_begin(VkExtent2D bare, uint32_t fb) {
         vkb_image *im = g_rt.color[i] ? vkb_image_of(g_rt.color[i]) : NULL;
         const view_t *v = g_rt.has_cview[i] ? &g_rt.cview[i] : NULL;
         if (im && im->refresh_from) vkb_tex_refresh(cb, im);   // newer contents at this memory in another size (not in a pass yet)
-        if (!im || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !vkb_view(im, v, 1, -1)) {
+        VkImageView image_view = im && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? vkb_view(im, v, 1, -1) : VK_NULL_HANDLE;
+        if (!image_view) {
             if (im) vkb_audit(A_RT_NOT_ATTACHABLE, NULL);
             if (im) {   // once per texture: which views of which textures (GPU compression into block-sized texels, L19)
                 static uint64_t seen[64];
@@ -2221,7 +2222,7 @@ static int pass_begin(VkExtent2D bare, uint32_t fb) {
         VkImageLayout layout = loop ? fb_layout : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         vkb_image_use(cb, im, layout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | (loop ? VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT : 0),
                       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | (loop ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0));
-        color[i].imageView = vkb_view(im, v, 1, -1);
+        color[i].imageView = image_view;
         vkb_image_written(im);
         color[i].imageLayout = layout;
         color[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
