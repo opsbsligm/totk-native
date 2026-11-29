@@ -142,6 +142,11 @@ static void VKAPI_CALL count_barrier(VkCommandBuffer cb, const VkDependencyInfo 
 }
 static void VKAPI_CALL count_begin(VkCommandBuffer cb, const VkRenderingInfo *r) { vkb_cnt_add(g_n_passes, 1); g_real_begin(cb, r); }
 
+void mtl_stats(uint64_t *passes, uint64_t *draws) {
+    *passes = vkb_cnt_sum(g_n_passes);
+    *draws = vkb_draw_count();
+}
+
 // Memory allocated through Vulkan (the memory log line every 300 presents), by kind: device-local (video memory),
 // host memory, game memory imported (takes no video memory). Counted by wrapping vkAllocateMemory / vkFreeMemory.
 enum { MK_DEVICE, MK_HOST, MK_IMPORT, MK_N };
