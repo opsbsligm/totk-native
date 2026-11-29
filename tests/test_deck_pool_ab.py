@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('deck_pool_ab', ROOT / 'tools/deck_pool_ab.py')
@@ -36,6 +37,21 @@ def write_case(case, first, last, drop=(), frame_ms=lambda number: 16.0 + number
 
 
 class HarnessTest(unittest.TestCase):
+    def test_near_black_viewport_is_reported_beside_a_valid_foreground_sample(self):
+        with tempfile.TemporaryDirectory() as name:
+            case = Path(name)
+            write_case(case, 100, 200)
+            for file in ('03-world-before-sample.png', '04-world-after-sample.png'):
+                (case / file).touch()
+            with patch.object(harness.shutil, 'which', return_value='/usr/bin/ffmpeg'), patch.object(
+                harness.subprocess, 'check_output', return_value=bytes(2_000) + b'\xff'
+            ):
+                summary = harness.summarize(case)
+            self.assertEqual(summary['selected_frames'], 99)
+            self.assertLess(summary['scene_viewport']['before']['nonblack_fraction'], 0.005)
+            self.assertTrue(any('near-black center viewport' in note for note in summary['limits']))
+            self.assertTrue(any('matches in both boundary captures' in note for note in summary['limits']))
+
     def test_world_window_uses_two_counters_written_after_confirmation(self):
         with tempfile.TemporaryDirectory() as name:
             log = Path(name) / 'ultratears.log'
