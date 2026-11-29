@@ -15,6 +15,8 @@ usage: python3 tools/deck_pool_ab.py run --dir <case-dir> --release <release-dir
            (copy only) --pool-mem cached|uncached|device selects the memory the copies live in
            --gpu-passprof-after <seconds> times every render pass of a window of presents that opens that far
            into the run (the game aggregates it by pass kind and logs the breakdown; diagnostic)
+           --no-periodic-stats takes frame timings without the game's periodic diagnostic reports and
+           uses draw counts in the timing stream to verify gameplay
        python3 tools/deck_pool_ab.py summarize --dir <case-dir>   # one completed case
 """
 import argparse
@@ -39,6 +41,7 @@ MAX_TSV_BYTES = 32 * 2**20
 MIN_FREE_BYTES = 2 * 2**30
 MENU_SETTLE_FRAMES = 100
 WORLD_MIN_DRAWS = 2001
+WORLD_DRAW_WINDOW = 120
 # The Deck's panel size, which is also the size the game is played at. The presenting window is a measured
 # variable (run --window-size), but it is NOT the scene size: with the game's dynamic resolution patched off
 # (tools/lifter/patches.py drs_off) the scene targets stay at the mode's fixed size, so a smaller window only
@@ -53,7 +56,7 @@ OPTIONAL_METRICS = ['@work_ms', '@proc_cpu_ms', '@upload_ms', '@mprotect_ms', '@
 # so a case measures the arm and nothing else, and an --env arm may not set them either.
 RESERVED_ENV = ('TOTK_POOL_COPY', 'TOTK_POOL_IMPORT', 'TOTK_WRITE_WATCH', 'TOTK_POOL_MEM',
                 'TOTK_INPUT_SCRIPT', 'TOTK_INPUT_FIFO', 'LD_PRELOAD', 'TOTK_HEADLESS', 'TOTK_SHOT',
-                'TOTK_GPU_PASSPROF')
+                'TOTK_GPU_PASSPROF', 'TOTK_STATS')
 
 
 def inventory(root):
@@ -297,6 +300,28 @@ def render_window(path, offset):
     return dict(first_present=first, last_present=last, draws_per_frame=(after - before) / (last - first))
 
 
+def timing_render_window(path, after_frame):
+    """Use the newest uninterrupted draw-count window after the load confirmation."""
+    with path.open('rb') as stream:
+        size = stream.seek(0, os.SEEK_END)
+        if size > MAX_TSV_BYTES:
+            raise RuntimeError('the timing file passed its budget')
+        offset = stream.seek(max(0, size - 2**20))
+        if offset:
+            stream.readline(size - offset)
+        tail = stream.read(size - stream.tell())
+    draws = [(int(frame), int(value)) for frame, value in
+             re.findall(rb'^([0-9]+)\t@draws\t([0-9]+)(?:\.0+)?\r?\n', tail, re.MULTILINE)
+             if int(frame) > after_frame]
+    window = draws[-WORLD_DRAW_WINDOW:]
+    if len(window) != WORLD_DRAW_WINDOW:
+        return None
+    if any(current[0] != previous[0] + 1 for previous, current in zip(window, window[1:])):
+        return None
+    return dict(first_present=window[0][0], last_present=window[-1][0],
+                draws_per_frame=statistics.mean(draws for _, draws in window), source='frame_timing_tsv')
+
+
 def wait_until(child, deadline, probe, message):
     while time.monotonic() < deadline:
         if child.poll() is not None:
@@ -512,6 +537,7 @@ def summarize(case):
                                             ms_per_present=float(one['per_present']), peak_ms=float(one['peak'])))
     summary = dict(source_commit=session['source_commit'], pool_mode=session['pool_mode'],
                    pool_mem=session.get('pool_mem', 'n/a'),
+                   periodic_stats=session.get('periodic_stats'),
                    window_size=session.get('window_size', [WINDOW_W, WINDOW_H]),
                    scope=session.get('scope', 'one scene; one window; foreground verified every sample'),
                    scene=session.get('scene', 'not labeled'),
@@ -605,11 +631,12 @@ def run(args):
         settings_sha256 = hashlib.sha256(contents).hexdigest()
     os.mkfifo(case / 'input.fifo', 0o600)
 
+    periodic_stats = not getattr(args, 'no_periodic_stats', False)
     env = dict(os.environ, DISPLAY=':0', XDG_RUNTIME_DIR='/run/user/1000',
                DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/1000/bus',
                XDG_DATA_HOME=str(case / 'data'), XDG_CACHE_HOME=str(case / 'cache'),
                XDG_CONFIG_HOME=str(case / 'config'), SDL_VIDEO_DRIVER='x11', SDL_VIDEODRIVER='x11',
-               TOTK_GYRO='1', TOTK_STATS='1',
+               TOTK_GYRO='1', TOTK_STATS='1' if periodic_stats else '0',
                DM_NVN_TSV=str(case / 'frame-timing.tsv'), DM_NVN_TSV_CALLS='0')
     for key in ('TOTK_POOL_COPY', 'TOTK_POOL_IMPORT', 'TOTK_WRITE_WATCH', 'TOTK_POOL_MEM',
                 'TOTK_INPUT_SCRIPT', 'TOTK_INPUT_FIFO', 'LD_PRELOAD', 'TOTK_HEADLESS', 'TOTK_SHOT'):
@@ -628,6 +655,10 @@ def run(args):
         env['TOTK_GPU_PASSPROF'] = str(passprof)
     # An A/B arm of one development switch: the caller names the variable, the harness owns every other one.
     extra = arm_env(getattr(args, 'env', []), env)
+    if not periodic_stats:
+        if 'TOTK_MEMMAP' in extra:
+            raise ValueError('TOTK_MEMMAP enables periodic reports and cannot be used with --no-periodic-stats')
+        env.pop('TOTK_MEMMAP', None)
     env.update(extra)
 
     command = ['bwrap', '--ro-bind', '/', '/', '--proc', '/proc', '--dev-bind', '/dev', '/dev',
@@ -643,6 +674,7 @@ def run(args):
         pool_mem=pool_mem or 'cached (the default kind)',
         release=str(release), scene=args.scene, save_isolated=True, maximum_seconds=args.maximum_seconds,
         settings_sha256=settings_sha256, hud_settle_seconds=args.hud_settle_seconds,
+        periodic_stats=periodic_stats,
         window_size=list(size), gpu_passprof_after_s=passprof or None,
         extra_env=extra or None,
         command=command), indent=2) + '\n')
@@ -665,12 +697,14 @@ def run(args):
             target = last_frame(timing) + MENU_SETTLE_FRAMES
             wait_until(child, sample_deadline, lambda: last_frame(timing) >= target, 'the next save menu')
             deck.capture(capture)
+        before_load = last_frame(timing)
         deck.send(4, args.confirm_key)
         offset = render_log.stat().st_size if render_log.is_file() else 0
         time.sleep(args.load_seconds)
         if args.min_scene_draws:
             def world_window():
-                row = render_window(render_log, offset)
+                row = (render_window(render_log, offset) if periodic_stats else
+                       timing_render_window(timing, before_load))
                 return row if row and row['draws_per_frame'] >= args.min_scene_draws else None
 
             sampling['world_render_window'] = wait_until(child, sample_deadline, world_window,
@@ -773,6 +807,8 @@ def main():
     run_parser.add_argument('--hud-settle-seconds', type=int, default=12,
                             help='wait this long after loading and optional movement before the start screenshot and sample')
     run_parser.add_argument('--sample-seconds', type=int, default=50)
+    run_parser.add_argument('--no-periodic-stats', action='store_true',
+                            help='disable periodic diagnostic reports and verify gameplay from timing draw counts')
     run_parser.add_argument('--maximum-seconds', type=int, default=240)
     run_parser.add_argument('--window-size', default=f'{WINDOW_W}x{WINDOW_H}',
                             help='presenting window size WxH; TOTK renders its scene at this size, so it is the '

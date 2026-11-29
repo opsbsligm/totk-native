@@ -12,7 +12,7 @@
 #include "nvn/totk_vpool.h"
 
 // ---------------- mtl_*: execution ----------------
-int mtl_warm_wait(int timeout_ms) { (void)timeout_ms; return 1; }
+int mtl_warm_wait(int timeout_ms) { (void)timeout_ms; return 0; }
 void mtl_prog_release(prog_t *p) { (void)p; }
 void mtl_dead_forget(const uint64_t *serials, size_t n) { (void)serials; (void)n; }
 void mtl_pin_refs(void (*mark)(const void *)) { (void)mark; }
@@ -45,7 +45,6 @@ uint64_t mtl_pkg_miss(void) { return 0; }
 void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads) { *uploads = *reuploads = 0; }
 void mtl_pool_res_stats(uint64_t v[4]) { memset(v, 0, 4 * sizeof *v); }
 void mtl_ren_stats(uint64_t v[6]) { memset(v, 0, 6 * sizeof *v); }
-void mtl_stats(uint64_t *passes, uint64_t *draws) { *passes = *draws = 0; }
 uint64_t mtl_udc_saved_bytes(void) { return 0; }
 uint64_t mtl_upload_bytes(void) { return 0; }
 uint64_t mtl_upload_gpu_ns_take(void) { return 0; }

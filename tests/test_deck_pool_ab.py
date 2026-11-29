@@ -76,6 +76,26 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(harness.render_window(log, offset),
                              dict(first_present=1200, last_present=1500, draws_per_frame=7000))
 
+    def test_quiet_world_window_requires_contiguous_frames_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as name:
+            timing = Path(name) / 'frame-timing.tsv'
+            first = 1201
+            last = first + harness.WORLD_DRAW_WINDOW - 1
+
+            def row(frame, draws=7200):
+                return f'{frame}\t@draws\t{draws}.000\n'
+
+            old = ''.join(row(frame) for frame in range(first - harness.WORLD_DRAW_WINDOW, first))
+            window = ''.join(row(frame) for frame in range(first, last + 1))
+            timing.write_text(old)
+            self.assertIsNone(harness.timing_render_window(timing, first - 1))
+            timing.write_text(old + window.replace(row(first + 10), ''))
+            self.assertIsNone(harness.timing_render_window(timing, first - 1))
+            timing.write_text(old + window + f'{last + 1}\t@draws\t999')
+            self.assertEqual(harness.timing_render_window(timing, first - 1),
+                             dict(first_present=first, last_present=last, draws_per_frame=7200,
+                                  source='frame_timing_tsv'))
+
     def test_percentiles_cover_only_the_sample_window(self):
         with tempfile.TemporaryDirectory() as name:
             case = Path(name)
