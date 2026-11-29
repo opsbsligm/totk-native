@@ -312,6 +312,7 @@ static treg_t *g_treg;
 static sreg_t *g_sreg;
 static int g_ntreg, g_nsreg;
 static vkb_rw g_reg_mu = VKB_RW_INITIALIZER;   // game threads register while the recording threads read
+static _Atomic uint64_t g_texture_reg_revision;
 
 static void *grow(void *a, int *n, int need, size_t elem) {
     if (need < *n) return a;
@@ -332,6 +333,7 @@ void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
     if (t) r->t = *t;
     r->has_view = v != NULL;
     if (v) r->v = *v;
+    atomic_fetch_add_explicit(&g_texture_reg_revision, 1, memory_order_release);
     vkb_rw_write_end(&g_reg_mu);
 }
 void mtl_reg_samp(int id, const samp_par *p) {
@@ -493,16 +495,19 @@ static VkImageViewType view_type_of(uint16_t t) {   // Ryujinx SamplerType
     }
 }
 
-// The image a texture handle names (NULL: none / not an image yet); *view points to a copy of the pool entry's view.
-static vkb_image *handle_image(uint64_t h, const view_t **view) {
+static view_t *image_view_slot(void) {
     static __thread view_t views[64];
     static __thread unsigned next;
-    int id = (int)(h & 0xFFFFF);
+    return &views[next++ & 63];
+}
+
+// The image a texture id names; *view points to a copy of the pool entry's view.
+static vkb_image *resolve_texture_image(int id, const view_t **view) {
     vkb_rw_read(&g_reg_mu, LK_TEXREG);
     if (id <= 0 || id >= g_ntreg || !g_treg[id].valid) { vkb_rw_read_end(&g_reg_mu); *view = NULL; return NULL; }
     tex_t t = g_treg[id].t;
     view_t *v = NULL;
-    if (g_treg[id].has_view) { v = &views[next++ & 63]; *v = g_treg[id].v; }
+    if (g_treg[id].has_view) { v = image_view_slot(); *v = g_treg[id].v; }
     vkb_rw_read_end(&g_reg_mu);
     vkb_image *im = vkb_image_of(&t);
     // Texture objects over the same memory share one image whatever their swizzle (it does not change the memory): an
@@ -511,7 +516,7 @@ static vkb_image *handle_image(uint64_t h, const view_t **view) {
     const nvn_texdesc *a = im ? &im->d : NULL;
     if (a && (!v || !v->set_swizzle) && (a->swizzle_r != t.d.swizzle_r || a->swizzle_g != t.d.swizzle_g ||
                                          a->swizzle_b != t.d.swizzle_b || a->swizzle_a != t.d.swizzle_a)) {
-        if (!v) { v = &views[next++ & 63]; memset(v, 0, sizeof *v); }
+        if (!v) { v = image_view_slot(); memset(v, 0, sizeof *v); }
         int own = t.d.swizzle_r | t.d.swizzle_g | t.d.swizzle_b | t.d.swizzle_a;   // none set: identity
         v->set_swizzle = 1;
         v->swz[0] = own ? (uint8_t)t.d.swizzle_r : NVN_TEXTURE_SWIZZLE_R;
@@ -521,6 +526,62 @@ static vkb_image *handle_image(uint64_t h, const view_t **view) {
     }
     *view = v;
     return im;
+}
+
+typedef struct {
+    uint64_t fence, revision;
+    uint32_t id;
+    bool has_view;
+    vkb_image *image;
+    view_t view;
+} texture_binding;
+static __thread texture_binding t_texture_bindings[256];
+static pthread_once_t g_texture_cache_config = PTHREAD_ONCE_INIT;
+static bool g_texture_cache_enabled;
+
+static void configure_texture_cache(void) {
+    const char *value = getenv("TOTK_VK_TEXTURE_BINDING_CACHE");
+#ifdef __linux__
+    g_texture_cache_enabled = !value || strcmp(value, "0");
+#else
+    g_texture_cache_enabled = value && !strcmp(value, "1");
+#endif
+    VLOG("texture binding cache %s", g_texture_cache_enabled ? "enabled" : "disabled");
+}
+
+static vkb_image *handle_image(uint64_t handle, const view_t **view) {
+    uint32_t id = (uint32_t)(handle & 0xFFFFF);
+    if (!g_texture_cache_enabled || !vkb_mt_recording())
+        return resolve_texture_image((int)id, view);
+    if (!id) {
+        *view = NULL;
+        return NULL;
+    }
+
+    // Images remain alive through recording of this submission. Registry writes invalidate the descriptor snapshot.
+    uint64_t fence = mtl_last_fence();
+    uint64_t revision = atomic_load_explicit(&g_texture_reg_revision, memory_order_acquire);
+    texture_binding *binding = &t_texture_bindings[(id * UINT32_C(0x9e3779b9)) >> 24];
+    if (binding->image && binding->fence == fence && binding->revision == revision && binding->id == id) {
+        *view = NULL;
+        if (binding->has_view) {
+            view_t *copy = image_view_slot();
+            *copy = binding->view;
+            *view = copy;
+        }
+        return binding->image;
+    }
+
+    vkb_image *image = resolve_texture_image((int)id, view);
+    if (image) {
+        binding->image = image;
+        binding->fence = fence;
+        binding->revision = revision;
+        binding->id = id;
+        binding->has_view = *view != NULL;
+        if (*view) binding->view = **view;
+    }
+    return image;
 }
 
 // ---------------- sampled render targets ----------------
@@ -1763,6 +1824,7 @@ void vkb_draw_prescan(const uint8_t *a, int indexed, int dispatch) {
 
 // Objects made on first use: made before threads record (the prologue is this thread's command buffer then).
 void vkb_draw_mt_init(void) {
+    pthread_once(&g_texture_cache_config, configure_texture_cache);
     big_init();
     fixed_buffers();
     if (!g_dummy) dummy_init();
