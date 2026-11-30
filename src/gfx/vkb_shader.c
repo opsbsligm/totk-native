@@ -317,15 +317,19 @@ static int dref_clamp(void) {
 // Which translation of a shader, as the compiled binaries are keyed (vkb_shbin_variant.stamp), and the rewrites
 // load_module makes. From the pack: the hash of its .res.json and .spv (tools/pack_shaders.py). From a folder: the
 // .res.json's last write (seconds) and size, taken from _stat64 here and from FindFirstFile in ahead_thread.
-static uint32_t stamp_fold(uint64_t h) {
+static int needs_shadow_output_w(const char *key) {
+    return !strcmp(key, "e7ef0fdf8e275aac4a434945a10aa9a9cb0809f1af081e3089706daff7426613");
+}
+static uint32_t stamp_fold(const char *key, uint64_t h) {
     if (dref_clamp()) h ^= 0x5BD1E995ull << 32;   // binaries made before the clamp are not used (the halves fold below)
     if (!vkc.has_interlock) h ^= 0x27D4EB2Full << 32;   // nor those of modules with the interlock (vkb_spv_drop_interlock)
+    if (needs_shadow_output_w(key)) h ^= 0x743F5A6Cull << 32;
     return (uint32_t)(h ^ h >> 32) | 1;   // never 0
 }
-static uint32_t stamp_of(uint64_t mtime_s, uint64_t size) {
-    return stamp_fold((mtime_s * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full));
+static uint32_t stamp_of(const char *key, uint64_t mtime_s, uint64_t size) {
+    return stamp_fold(key, (mtime_s * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full));
 }
-static uint32_t stamp_packed(uint32_t content) { return stamp_fold((uint64_t)content * 0x9E3779B97F4A7C15ull); }
+static uint32_t stamp_packed(const char *key, uint32_t content) { return stamp_fold(key, (uint64_t)content * 0x9E3779B97F4A7C15ull); }
 
 // Reads the reflection into s and rewrites the SPIR-V bindings into the universal layout: *spv_out (malloc) of
 // *bytes. The shader object is made by the caller.
@@ -334,7 +338,7 @@ static int load_module(vkb_shader *s, const char *key, int nvn_stage, uint32_t *
     uint32_t *spv = NULL, content;
     size_t nspv = 0;
     if (from_pack()) {
-        s->stamp = vkb_shpack_get(key, &j, &spv, &nspv, &content) ? stamp_packed(content) : 0;
+        s->stamp = vkb_shpack_get(key, &j, &spv, &nspv, &content) ? stamp_packed(key, content) : 0;
     } else {
         char path[1024];
         snprintf(path, sizeof path, "%s/%s.res.json", cache_dir(), key);
@@ -350,7 +354,7 @@ static int load_module(vkb_shader *s, const char *key, int nvn_stage, uint32_t *
 #else
             _stat64(path, &st)
 #endif
-             == 0 ? stamp_of((uint64_t)st.st_mtime, (uint64_t)st.st_size) : 0;
+             == 0 ? stamp_of(key, (uint64_t)st.st_mtime, (uint64_t)st.st_size) : 0;
         snprintf(path, sizeof path, "%s/%s.spv", cache_dir(), key);
         spv = (uint32_t *)read_file(path, &nspv);
     }
@@ -418,6 +422,17 @@ static int load_module(vkb_shader *s, const char *key, int nvn_stage, uint32_t *
     free(j);
     // rewrite Binding decorations (OpDecorate %id Binding n: opcode 71, decoration 33)
     size_t nw = drop_cull_distance(spv, nspv / 4);
+    if (nvn_stage == 0 && needs_shadow_output_w(key)) {
+        // The low-resolution shadow pass reads Location 0.w for its projection.
+        // This vertex module writes only xyz; give w the ordinary homogeneous default.
+        uint32_t *initialized;
+        size_t ninitialized;
+        if (vkb_spv_init_output_w(spv, nw, &initialized, &ninitialized)) {
+            free(spv);
+            spv = initialized;
+            nw = ninitialized;
+        } else VLOG("shader %s: shadow output W initialization could not be applied", key);
+    }
     uint32_t *clamped = NULL;
     size_t ncl = 0;
     if (dref_clamp() && vkb_spv_clamp_dref(spv, nw, &clamped, &ncl)) { free(spv); spv = clamped; nw = ncl; }
@@ -685,7 +700,7 @@ static void ahead_pack(void) {
         uint32_t content;
         vkb_shpack_key(i, key, &content);
         atomic_fetch_add(&g_ahead_total, 1);
-        vkb_shbin_variant v0 = {{0}, stamp_packed(content)};
+        vkb_shbin_variant v0 = {{0}, stamp_packed(key, content)};
         vkb_shbin_mark(key, v0.stamp);
         // Every shader the pass counted is one step, whether it compiled, was already cached, or had no translation.
         if (vkb_shbin_has(key, &v0)) atomic_fetch_add(&g_ahead_done, 1);
@@ -776,11 +791,11 @@ static void *ahead_thread(void *unused) {
 #ifdef __linux__
         struct stat st;
         if (fstatat(dirfd(directory), filename, &st, 0) || !S_ISREG(st.st_mode)) { nd_shader_warm_step(); continue; }
-        vkb_shbin_variant v0 = {{0}, stamp_of((uint64_t)st.st_mtime, (uint64_t)st.st_size)};
+        vkb_shbin_variant v0 = {{0}, stamp_of(key, (uint64_t)st.st_mtime, (uint64_t)st.st_size)};
 #else
         uint64_t ft = (uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime;
         uint64_t mtime = ft >= 116444736000000000ull ? (ft - 116444736000000000ull) / 10000000ull : 0;   // FILETIME -> Unix seconds
-        vkb_shbin_variant v0 = {{0}, stamp_of(mtime, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow)};
+        vkb_shbin_variant v0 = {{0}, stamp_of(key, mtime, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow)};
 #endif
         vkb_shbin_mark(key, v0.stamp);   // the binaries of other stamps are old (vkb_shbin_compact)
         if (vkb_shbin_has(key, &v0)) { atomic_fetch_add(&g_ahead_done, 1); nd_shader_warm_step(); continue; }
