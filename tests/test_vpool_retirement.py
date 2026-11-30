@@ -140,6 +140,16 @@ static int samplers_destroyed;
 static void VKAPI_CALL sampler_destroy(VkDevice d,VkSampler s,const VkAllocationCallbacks *a) {
     (void)d;(void)a;assert((uintptr_t)s==0x77);samplers_destroyed++;
 }
+static int texture_images_destroyed, texture_allocations_released;
+static void VKAPI_CALL texture_image_destroy(VkDevice d,VkImage image,const VkAllocationCallbacks *a) {
+    (void)d;(void)a;
+    assert((uintptr_t)image==0x91 && !texture_images_destroyed && !texture_allocations_released);
+    texture_images_destroyed++;
+}
+static void vkb_image_pool_release(void *allocation) {
+    assert((uintptr_t)allocation==0x92 && texture_images_destroyed==1 && !texture_allocations_released);
+    texture_allocations_released++;
+}
 static void destroy_later(VkImageView,VkImage,VkDeviceMemory,VkBuffer);
 static void destroy_later_release(VkImageView,VkImage,VkDeviceMemory,VkBuffer,void (*)(void *),void *);
 void vkb_destroy_sampler_later(VkSampler);
@@ -248,6 +258,13 @@ int main(void) {
     vkb_destroy_sampler_later((VkSampler)(uintptr_t)0x77);
     dead_tag(20);dead_reap(19);assert(!samplers_destroyed);
     dead_reap(20);assert(samplers_destroyed==1);
+    // A suballocated texture returns its allocation only after the image is destroyed at its fence.
+    vk.vkDestroyImage=texture_image_destroy;
+    vkb_destroy_texture_later((VkImage)(uintptr_t)0x91,VK_NULL_HANDLE,(void *)(uintptr_t)0x92);
+    dead_reap(UINT64_MAX);assert(!texture_images_destroyed && !texture_allocations_released);
+    dead_tag(21);dead_reap(20);assert(!texture_images_destroyed && !texture_allocations_released);
+    dead_reap(21);assert(texture_images_destroyed==1 && texture_allocations_released==1);
+    dead_reap(UINT64_MAX);assert(texture_images_destroyed==1 && texture_allocations_released==1);
     // Every import failure releases its host reference after any Vulkan cleanup.
     g_ok=1;guest=mmap(NULL,0x10000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(guest!=MAP_FAILED);
     for(import_failure=PROPERTY_FAIL;import_failure<=BIND_FAIL;import_failure++) {
