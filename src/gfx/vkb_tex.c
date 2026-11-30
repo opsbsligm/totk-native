@@ -1037,6 +1037,29 @@ static void surf_run(void) {
     atomic_store(&g_snext, 0);
     pool_run(surf_work, g_sj.ns >= 8);
 }
+
+enum { ASTC_COPY_BATCH = 64 };
+typedef struct {
+    VkBuffer buffer;
+    uint32_t used, limit;
+    VkBufferImageCopy copies[ASTC_COPY_BATCH];
+} astc_copies;
+
+static void astc_copy_flush(astc_copies *batch, VkCommandBuffer cb, VkImage dst, const char *checkpoint) {
+    if (!batch->used) return;
+    vkb_checkpoint(checkpoint, NULL, NULL);
+    vk.vkCmdCopyBufferToImage(cb, batch->buffer, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, batch->used, batch->copies);
+    batch->used = 0;
+}
+
+static void astc_copy_add(astc_copies *batch, VkCommandBuffer cb, VkImage dst, const char *checkpoint, VkBuffer buffer,
+                          const VkBufferImageCopy *region) {
+    if (batch->used && batch->buffer != buffer) astc_copy_flush(batch, cb, dst, checkpoint);
+    batch->buffer = buffer;
+    batch->copies[batch->used++] = *region;
+    if (batch->used == batch->limit) astc_copy_flush(batch, cb, dst, checkpoint);
+}
+
 // The ASTC blocks in rows are for the CPU only (the cache key, a miss decoded): laid out in ordinary memory. They were
 // put in upload memory and read back from it for the key - memory the CPU reads very slowly (uncached, often on the GPU):
 // 25-48 ms for a 240x384 array texture of 60 layers and 9 levels, the hitches in the Depths (2026-10-29).
@@ -1086,6 +1109,12 @@ static void astc_upload(VkCommandBuffer cb, vkb_image *im, const uint8_t *src, i
                  (unsigned long long)im->serial, d->format, im->width, im->height, d->target, im->levels, im->layers, have, ns, (const void *)im->storage);
     }
     vkb_image_use(cb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    // Each surface is a distinct mip and layer. A batch retains the original order and source offsets.
+    const char *copy_batch = getenv("TOTK_VK_ASTC_COPY_BATCH");
+    const char *checkpoint = im->bc7 ? "upload texture (BC7)" : "upload texture";
+    astc_copies batch;
+    batch.used = 0;
+    batch.limit = copy_batch && !strcmp(copy_batch, "0") ? 1 : ASTC_COPY_BATCH;
     if (im->bc7) {   // blocks from the cache (a surface missing from it: encoded now)
         int bcf = im->bc7 == 2 ? VKB_BC_1 : VKB_BC_7;
         for (int i = 0; i < ns; i++) {
@@ -1104,9 +1133,9 @@ static void astc_upload(VkCommandBuffer cb, vkb_image *im, const uint8_t *src, i
             }
             VkBufferImageCopy r = {.bufferOffset = s->off, .bufferRowLength = (s->lw + 3) / 4 * 4, .bufferImageHeight = (s->lh + 3) / 4 * 4,
                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s->level, s->layer, 1}, .imageExtent = {s->lw, s->lh, s->ld}};
-            vkb_checkpoint("upload texture (BC7)", NULL, NULL);
-            vk.vkCmdCopyBufferToImage(cb, s->buf, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            astc_copy_add(&batch, cb, im->img, checkpoint, s->buf, &r);
         }
+        astc_copy_flush(&batch, cb, im->img, checkpoint);
     } else {   // decoded to RGBA8 (all surfaces together), then queued for encoding
         for (int i = 0; i < ns; i++) {
             surf_t *s = &sf[i];
@@ -1118,9 +1147,9 @@ static void astc_upload(VkCommandBuffer cb, vkb_image *im, const uint8_t *src, i
                 astc_add(s->rows + s->slice * z, s->lw, s->lh, (uint32_t)bw, (uint32_t)bh, srgb, s->rgba + (VkDeviceSize)s->lw * s->lh * 4 * z);
             VkBufferImageCopy r = {.bufferOffset = off, .bufferRowLength = s->lw, .bufferImageHeight = s->lh,
                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s->level, s->layer, 1}, .imageExtent = {s->lw, s->lh, s->ld}};
-            vkb_checkpoint("upload texture", NULL, NULL);
-            vk.vkCmdCopyBufferToImage(cb, buf, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            astc_copy_add(&batch, cb, im->img, checkpoint, buf, &r);
         }
+        astc_copy_flush(&batch, cb, im->img, checkpoint);
         astc_run();
         for (int i = 0; i < ns; i++)
             if (sf[i].rgba && !sf[i].have) vkb_bc7_queue(sf[i].k, sf[i].rgba, sf[i].lw, sf[i].lh, sf[i].ld, srgb);
