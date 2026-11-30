@@ -24,6 +24,9 @@
 #include "nvn/nvn_mtl.h"
 #include "../vk/present.h"
 #include "vkb.h"
+#ifdef __linux__
+#include "vkb_image_pool.h"
+#endif
 #include "vkb_shader.h"
 #include "vkb_audit.h"
 #include "vkb_lock.h"
@@ -180,13 +183,14 @@ static VkResult alloc_retry(VkDevice d, const VkMemoryAllocateInfo *ai, const Vk
              (runtime_now_ns() - t0) / 1e6, freed / 1048576.0, (unsigned long long)n, (unsigned long long)atomic_load(&g_oom_recovered));
     return r;
 }
-static VkResult VKAPI_CALL count_alloc(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *m) {
+static VkResult count_alloc_impl(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a,
+                                 VkDeviceMemory *m, int retry) {
     VkResult r = g_real_alloc(d, ai, a, m);
     int tag = vkb_mtag;
     vkb_mtag = MT_OTHER;
     int kind = MK_HOST;
     for (const VkBaseInStructure *p = ai->pNext; p; p = p->pNext) if (p->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) kind = MK_IMPORT;
-    if (r != VK_SUCCESS && kind != MK_IMPORT) r = alloc_retry(d, ai, a, m, tag, r);
+    if (r != VK_SUCCESS && kind != MK_IMPORT && retry) r = alloc_retry(d, ai, a, m, tag, r);
     if (r != VK_SUCCESS) return r;
     if (kind == MK_IMPORT) tag = -1;   // game memory, not ours
     else atomic_fetch_add(&g_tag_bytes[tag], ai->allocationSize);
@@ -203,6 +207,19 @@ static VkResult VKAPI_CALL count_alloc(VkDevice d, const VkMemoryAllocateInfo *a
     pthread_mutex_unlock(&g_memtab_mu);
     return r;
 }
+static VkResult VKAPI_CALL count_alloc(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *m) {
+    return count_alloc_impl(d, ai, a, m, 1);
+}
+#ifdef __linux__
+static VkResult VKAPI_CALL count_pool_alloc(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *m) {
+    int previous = vkb_mtag;
+    vkb_mtag = MT_IMAGE;
+    // VMA may hold its pool lock here. The retry path can wait for a retirement that needs the same lock.
+    VkResult r = count_alloc_impl(d, ai, a, m, 0);
+    vkb_mtag = previous;
+    return r;
+}
+#endif
 static void VKAPI_CALL count_free(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
     if (m && g_memtab) {
         uint64_t h = (uint64_t)(uintptr_t)m;
@@ -280,6 +297,14 @@ static void backend_init(void) {
             g_real_barrier = vk.vkCmdPipelineBarrier2; vk.vkCmdPipelineBarrier2 = count_barrier;
             g_real_alloc = vk.vkAllocateMemory; vk.vkAllocateMemory = count_alloc;
             g_real_free = vk.vkFreeMemory; vk.vkFreeMemory = count_free;
+#ifdef __linux__
+            const char *pool = getenv("TOTK_VK_IMAGE_SUBALLOC");
+            if (pool && !strcmp(pool, "1")) {
+                VkResult r = vkb_image_pool_init(vkc.instance, vkc.gpu, vkc.device, vk.vkGetInstanceProcAddr,
+                                                 vk.vkGetDeviceProcAddr, count_pool_alloc, count_free, vkc.has_memory_budget);
+                VLOG("texture suballocation: %s (%d)", r == VK_SUCCESS ? "on" : "initialization failed", (int)r);
+            }
+#endif
         }
         vkb_state_reset();
         VLOG("replayer %s", ok ? "on Vulkan" : "without a GPU: submissions complete at once");
@@ -1594,6 +1619,17 @@ static void destroy_later(VkImageView view, VkImage img, VkDeviceMemory mem, VkB
     destroy_later_release(view, img, mem, buf, NULL, NULL);
 }
 void vkb_destroy_later(VkImageView view, VkImage img, VkDeviceMemory mem) { destroy_later(view, img, mem, VK_NULL_HANDLE); }
+void vkb_destroy_texture_later(VkImage img, VkDeviceMemory mem, void *allocation) {
+#ifdef __linux__
+    if (allocation) {
+        destroy_later_release(VK_NULL_HANDLE, img, VK_NULL_HANDLE, VK_NULL_HANDLE, vkb_image_pool_release, allocation);
+        return;
+    }
+#else
+    (void)allocation;
+#endif
+    vkb_destroy_later(VK_NULL_HANDLE, img, mem);
+}
 // A shader object no program holds any more (vkb_shader.c): the submission being recorded may still bind it.
 void vkb_destroy_shader_later(VkShaderEXT sh) {
     dead *d = malloc(sizeof *d);
