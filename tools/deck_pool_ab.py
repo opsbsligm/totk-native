@@ -594,6 +594,21 @@ def summarize(case):
     return summary
 
 
+def copy_settings_fixture(source, config_root):
+    config = Path(source).expanduser()
+    assert config.is_file() and not config.is_symlink() and config.stat().st_size <= 16 * 1024
+    contents = config.read_bytes()
+    assert len(contents) <= 16 * 1024
+    isolated = config_root / 'totk-native'
+    isolated.mkdir()
+    # The runtime rejects preferences with any group or other permission bits.
+    fd = os.open(isolated / 'control.ini', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(contents)
+    return hashlib.sha256(contents).hexdigest()
+
+
 def run(args):
     case, release = Path(args.dir).resolve(), Path(args.release).resolve()
     size = parse_size(args.window_size)
@@ -621,14 +636,7 @@ def run(args):
     (case / 'config').mkdir()
     settings_sha256 = None
     if args.settings_fixture:
-        config = Path(args.settings_fixture).expanduser()
-        assert config.is_file() and not config.is_symlink() and config.stat().st_size <= 16 * 1024
-        contents = config.read_bytes()
-        assert len(contents) <= 16 * 1024
-        isolated = case / 'config' / 'totk-native'
-        isolated.mkdir()
-        (isolated / 'control.ini').write_bytes(contents)
-        settings_sha256 = hashlib.sha256(contents).hexdigest()
+        settings_sha256 = copy_settings_fixture(args.settings_fixture, case / 'config')
     os.mkfifo(case / 'input.fifo', 0o600)
 
     periodic_stats = not getattr(args, 'no_periodic_stats', False)
