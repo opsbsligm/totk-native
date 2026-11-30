@@ -260,6 +260,69 @@ void vkb_spv_input_int_masks(const uint32_t *in, size_t nw, uint32_t *umask, uin
     free(loc_of); free(pointee); free(kind);
 }
 
+int vkb_spv_init_output_w(const uint32_t *in, size_t nw, uint32_t **out, size_t *outw) {
+    enum { OP_ENTRY = 15, OP_CONSTANT = 43, OP_FUNCTION = 54, OP_STORE = 62, OP_LABEL = 248 };
+    enum { DEC_COMPONENT = 31, SC_OUTPUT = 3 };
+    if (nw < 5 || in[3] == UINT32_MAX) return 0;
+    uint32_t entry = 0, location = 0, f32 = 0, vec = 0, integers[2] = {0};
+    uint32_t vec_pointer = 0, scalar_pointer = 0, one = 0, w_index = 0;
+    int output = 0, entry_function = 0, entry_label = 0;
+    size_t at = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = in[i] & 0xffff, wc = in[i] >> 16;
+        if (!wc || wc > nw - i) return 0;
+        const uint32_t *a = in + i + 1;
+        if (op == OP_ENTRY && wc >= 4 && a[0] == 0) entry = a[1];   // Vertex
+        else if (op == OP_TYPE_FLOAT && wc == 3 && a[1] == 32) f32 = a[0];
+        else if (op == OP_TYPE_INT && wc == 4 && a[1] == 32 && a[2] < 2) integers[a[2]] = a[0];
+        else if (op == OP_TYPE_VECTOR && wc == 4 && f32 && a[1] == f32 && a[2] == 4) vec = a[0];
+        else if (op == OP_TYPE_POINTER && wc == 4 && a[1] == SC_OUTPUT) {
+            if (a[2] == vec) vec_pointer = a[0];
+            if (a[2] == f32) scalar_pointer = a[0];
+        } else if (op == OP_CONSTANT && wc == 4) {
+            if (f32 && a[0] == f32 && a[2] == 0x3f800000u) one = a[1];
+            if ((a[0] == integers[0] || a[0] == integers[1]) && a[2] == 3) w_index = a[1];
+        } else if (op == OP_FUNCTION && wc == 5) entry_function = entry && a[1] == entry;
+
+        if (entry_function && op == OP_LABEL) entry_label = 1;
+        else if (entry_label && !at && op != OP_VARIABLE && op != 8 && op != 317) at = i;   // after locals and line records
+        i += wc;
+    }
+    if (!at || !vec_pointer || !scalar_pointer || !one || !w_index) return 0;
+    // The known shader has one vec4 output variable at Location 0. Do not match its vertex input at the same location.
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = in[i] & 0xffff, wc = in[i] >> 16;
+        const uint32_t *a = in + i + 1;
+        if (op == OP_VARIABLE && wc >= 4 && a[0] == vec_pointer && a[2] == SC_OUTPUT) {
+            uint32_t variable = a[1];
+            int at_zero = 0, other_component = 0;
+            for (size_t j = 5; j < i;) {
+                uint32_t dec = in[j] & 0xffff, len = in[j] >> 16;
+                const uint32_t *d = in + j + 1;
+                if (dec == OP_DECORATE && len == 4 && d[0] == variable) {
+                    if (d[1] == DEC_LOCATION && !d[2]) at_zero = 1;
+                    if (d[1] == DEC_COMPONENT && d[2]) other_component = 1;
+                }
+                j += len;
+            }
+            if (at_zero && !other_component) { location = variable; output++; }
+        }
+        i += wc;
+    }
+    if (output != 1) return 0;
+
+    words o = {0};
+    for (size_t i = 0; i < at; i++) put(&o, in[i]);
+    uint32_t ptr = in[3];
+    put_ins(&o, OP_ACCESS_CHAIN, 4, (uint32_t[]){scalar_pointer, ptr, location, w_index});
+    put_ins(&o, OP_STORE, 2, (uint32_t[]){ptr, one});
+    for (size_t i = at; i < nw; i++) put(&o, in[i]);
+    o.w[3] = ptr + 1;
+    *out = o.w;
+    *outw = o.n;
+    return 1;
+}
+
 static uint32_t location_mask(const uint32_t *in, size_t nw, uint32_t storage);
 uint32_t vkb_spv_input_mask(const uint32_t *in, size_t nw) { return location_mask(in, nw, SC_INPUT); }
 uint32_t vkb_spv_output_mask(const uint32_t *in, size_t nw) { return location_mask(in, nw, 3); }   // StorageClass Output
