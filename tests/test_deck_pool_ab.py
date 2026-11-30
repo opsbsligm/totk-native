@@ -1,7 +1,10 @@
 """The Deck A/B harness must reject incomplete samples and report the submission side honestly."""
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -37,6 +40,24 @@ def write_case(case, first, last, drop=(), frame_ms=lambda number: 16.0 + number
 
 
 class HarnessTest(unittest.TestCase):
+    def test_settings_fixture_has_the_permissions_required_by_the_runtime(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            source = root / 'fixture.ini'
+            config = root / 'config'
+            config.mkdir()
+            contents = b'anchor=0\nfps=30\ngyro=1\n'
+            source.write_bytes(contents)
+            previous = os.umask(0o022)
+            try:
+                digest = harness.copy_settings_fixture(source, config)
+            finally:
+                os.umask(previous)
+            actual = config / 'totk-native' / 'control.ini'
+            self.assertEqual(stat.S_IMODE(actual.stat().st_mode), 0o600)
+            self.assertEqual(actual.read_bytes(), contents)
+            self.assertEqual(digest, hashlib.sha256(contents).hexdigest())
+
     def test_near_black_viewport_is_reported_beside_a_valid_foreground_sample(self):
         with tempfile.TemporaryDirectory() as name:
             case = Path(name)
