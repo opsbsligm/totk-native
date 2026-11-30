@@ -307,7 +307,7 @@ static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
     return UINT32_MAX;
 }
 
-static int allocate_texture_image(vkb_image *im, const tex_t *t, const VkImageCreateInfo *ci) {
+static int allocate_texture_image(vkb_image *im, const VkImageCreateInfo *ci, uint64_t serial, const nvn_texdesc *d) {
 #ifdef __linux__
     if (vkb_image_pool_ready()) {
         VkResult r = vkb_image_pool_create(ci, &im->img, &im->allocation);
@@ -317,16 +317,18 @@ static int allocate_texture_image(vkb_image *im, const tex_t *t, const VkImageCr
             return 0;
         }
         // Retry using the stand-alone allocation path after VMA has released its internal locks.
-        static unsigned fallbacks;
-        if (fallbacks++ < 16) VLOG("texture suballocation fallback (%d)", (int)r);
+        static _Atomic unsigned fallbacks;
+        if (atomic_fetch_add_explicit(&fallbacks, 1, memory_order_relaxed) < 16)
+            VLOG("texture suballocation fallback (%d)", (int)r);
     }
 #endif
     VkResult r = vk.vkCreateImage(vkc.device, ci, NULL, &im->img);
     if (r != VK_SUCCESS) {
-        static int said;
-        if (said++ < 16) VLOG("texture %llu (format %#x target %d %ux%ux%u, %u levels, %u layers): vkCreateImage %d",
-                              (unsigned long long)t->serial, t->d.format, t->d.target,
-                              ci->extent.width, ci->extent.height, ci->extent.depth, ci->mipLevels, ci->arrayLayers, (int)r);
+        static _Atomic unsigned said;
+        if (atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 16)
+            VLOG("texture %llu (format %#x target %d %ux%ux%u, %u levels, %u layers): vkCreateImage %d",
+                 (unsigned long long)serial, d->format, d->target,
+                 ci->extent.width, ci->extent.height, ci->extent.depth, ci->mipLevels, ci->arrayLayers, (int)r);
         return 0;
     }
     VkMemoryRequirements req;
@@ -386,7 +388,7 @@ static int create(vkb_image *im, const tex_t *t) {
         .samples = ms && d->samples > 1 ? (VkSampleCountFlagBits)d->samples : VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-    if (!allocate_texture_image(im, t, &ci)) return 0;
+    if (!allocate_texture_image(im, &ci, t->serial, d)) return 0;
     im->serial = t->serial; im->d = *d; im->format = f; im->aspect = aspect; im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     im->width = w; im->height = h; im->depth = depth; im->layers = layers; im->levels = levels; im->astc = astc;
     im->storage = t->mem;
@@ -1021,18 +1023,11 @@ static int to_bc7(vkb_image *im, int srgb, int fmt) {
         .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = {im->width, im->height, 1}, .mipLevels = im->levels,
         .arrayLayers = im->layers, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-    VkImage img;
-    if (vk.vkCreateImage(vkc.device, &ci, NULL, &img) != VK_SUCCESS) return 0;
-    VkMemoryRequirements req;
-    vk.vkGetImageMemoryRequirements(vkc.device, img, &req);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
-                               .memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-    VkDeviceMemory mem;
-    vkb_mtag = MT_IMAGE;
-    if (ai.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(vkc.device, &ai, NULL, &mem) != VK_SUCCESS) { vk.vkDestroyImage(vkc.device, img, NULL); return 0; }
-    vk.vkBindImageMemory(vkc.device, img, mem, 0);
+    vkb_image replacement = {0};
+    if (!allocate_texture_image(&replacement, &ci, im->serial, &im->d)) return 0;
     vkb_destroy_texture_later(im->img, im->mem, im->allocation);   // the RGBA8 image no command has used
-    im->img = img; im->mem = mem; im->allocation = NULL; im->format = f; im->usage = usage;
+    im->img = replacement.img; im->mem = replacement.mem; im->allocation = replacement.allocation;
+    im->format = f; im->usage = usage;
     im->compressed = 1; im->bc7 = fmt == VKB_BC_1 ? 2 : 1;
     im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return 1;
