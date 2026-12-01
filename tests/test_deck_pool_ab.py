@@ -358,5 +358,126 @@ class HarnessTest(unittest.TestCase):
                 harness.inventory(root)
 
 
+class SceneDrivingTest(unittest.TestCase):
+    """A scene that pans the camera must drive the right stick, and must prove the game got it.
+
+    Both arms of the last flicker comparison meant 'turn the camera' but only wrote SEQ,LX,LY,HOLD, so the
+    right stick stayed centred and the run walked Link forward for thirty seconds instead -- off a cliff. The
+    harness now parses six numbers and refuses a scene the game did not acknowledge with the axes it was sent.
+    """
+
+    def test_the_six_number_form_carries_the_right_stick(self):
+        self.assertEqual(harness.parse_stick_spec('5,0,12000,9000,-4000,90'),
+                         dict(seq=5, lx=0, ly=12000, rx=9000, ry=-4000, hold=90))
+
+    def test_the_four_number_form_still_means_the_left_stick_only(self):
+        spec = harness.parse_stick_spec('5,0,12000,90')
+        self.assertEqual((spec['rx'], spec['ry']), (0, 0), 'the short form must leave the camera alone')
+
+    def test_an_out_of_range_axis_is_refused_before_the_run(self):
+        for entry in ('5,0,40000,0,0,90', '5,0,0,32768,0,90', '5,0,0,0,-32768,90'):
+            with self.assertRaises(SystemExit, msg=entry):
+                harness.parse_stick_spec(entry)
+
+    def test_a_hold_the_game_would_drop_is_refused_before_the_run(self):
+        for entry in ('5,0,0,0,0,0', f'5,0,0,0,0,{harness.MAX_STICK_HOLD + 1}', '5,0,0,0,0', 'x,0,0,0,0,90',
+                      '5,0,0,0'):
+            with self.assertRaises(SystemExit, msg=entry):
+                harness.parse_stick_spec(entry)
+
+    def test_the_ack_reader_recovers_stick_and_key_lines(self):
+        log = ('[totk-input] FIFO ready\n'
+               '[totk-input] seq=1 key=K frame=100 release=110\n'
+               '[totk-input] seq=5 stick=(0,12000,0,0) frame=900 release=990\n'
+               '[totk-input] seq=6 stick=(0,0,9000,-4000) frame=1000 release=1090\n'
+               'some unrelated line\n')
+        ack = harness.input_ack(log)
+        self.assertEqual(ack['rejected'], 0)
+        self.assertEqual([row for row in ack['accepted'] if 'axes' in row],
+                         [dict(seq=5, axes=[0, 12000, 0, 0]), dict(seq=6, axes=[0, 0, 9000, -4000])])
+        self.assertIn(dict(seq=1, key='K'), ack['accepted'])
+
+    def test_a_scene_the_game_did_not_echo_with_the_right_axes_fails(self):
+        spec = harness.parse_stick_spec('5,0,0,9000,-4000,90')
+        walked_instead = '[totk-input] seq=5 stick=(0,9000,0,0) frame=900 release=990\n'
+        with self.assertRaises(RuntimeError):
+            harness.verify_input_ack(walked_instead, [spec])
+        harness.verify_input_ack('[totk-input] seq=5 stick=(0,0,9000,-4000) frame=900\n', [spec])
+
+    def test_a_rejected_line_fails_the_scene_not_the_whole_run_silently(self):
+        spec = harness.parse_stick_spec('5,0,0,9000,0,90')
+        log = ('[totk-input] seq=5 stick=(0,0,9000,0) frame=900\n'
+               '[totk-input] rejected command\n')
+        with self.assertRaises(RuntimeError) as caught:
+            harness.verify_input_ack(log, [spec])
+        self.assertIn('rejected 1 FIFO line', str(caught.exception))
+
+    def test_the_written_line_is_the_language_the_game_parses(self):
+        """The harness writes the four-axis line; a one-sided edit would land in the game's reject branch."""
+        source = (ROOT / 'tools/deck_pool_ab.py').read_text()
+        self.assertRegex(source, r"f'\{sequence\}:A,\{lx\},\{ly\},\{rx\},\{ry\}\*\{hold\}\\n'")
+        self.assertNotIn("deck.stick(spec['seq'] + 1", source,
+                         'the sequence must be sent as asked: the game requires a strictly newer one')
+
+    def test_the_log_tail_read_stays_inside_its_budget(self):
+        with tempfile.TemporaryDirectory() as name:
+            log = Path(name) / 'launch.log'
+            log.write_bytes(b'x' * 5000 + b'\n[totk-input] seq=9 stick=(0,0,1,0) frame=1\n')
+            tail = harness.read_text_tail(log, 64)
+            self.assertIn('seq=9', tail)
+            self.assertLess(len(tail), 64)
+            self.assertEqual(harness.read_text_tail(Path(name) / 'absent', 64), '')
+
+    def test_the_ack_reader_survives_a_log_line_written_mid_line(self):
+        """Taken from a Deck run: the game's log writer interleaves threads, so an ack can land mid-line.
+
+        The pan2 case asked for a camera turn and the game echoed stick=(-9000,0,0,0), i.e. the old harness
+        had moved the left stick; reading only whole lines would have missed the ack entirely.
+        """
+        log = ('[totk-gfx] [long frame] frame 3296 ([totk-input] seq=11 stick=(-9000,0,0,0) frame=3496 release=4396\n'
+               '[totk-audio] w[totk-input] seq=12 stick=(9000,0,0,0) frame=4585 release=5485\n')
+        ack = harness.input_ack(log)
+        self.assertEqual([row['axes'] for row in ack['accepted'] if 'axes' in row],
+                         [[-9000, 0, 0, 0], [9000, 0, 0, 0]])
+        pan = [harness.parse_stick_spec('11,0,0,-9000,0,900'), harness.parse_stick_spec('12,0,0,9000,0,900')]
+        with self.assertRaises(RuntimeError):
+            harness.verify_input_ack(log, pan)
+
+    def test_a_missing_game_log_says_the_scene_could_not_be_checked(self):
+        spec = harness.parse_stick_spec('5,0,0,9000,0,90')
+        with self.assertRaises(RuntimeError) as caught:
+            harness.verify_input_ack('', [spec])
+        self.assertIn('reported nothing', str(caught.exception))
+
+    def test_an_oversized_log_is_refused_rather_than_read_in_part(self):
+        with tempfile.TemporaryDirectory() as name:
+            log = Path(name) / 'ultratears.log'
+            log.write_bytes(b'x' * (harness.MAX_LOG_BYTES + 1))
+            with self.assertRaises(RuntimeError):
+                harness.read_text_tail(log, harness.MAX_LOG_BYTES)
+
+
+class StickSequenceGateTest(unittest.TestCase):
+    """The game only accepts a newer sequence number, so a scene cannot reuse the menu clicks."""
+
+    def test_the_reserved_clicks_are_accounted_for(self):
+        """The gate has to match the clicks the run actually sends, or a scene reuses one and the game drops it."""
+        source = (ROOT / 'tools/deck_pool_ab.py').read_text()
+        self.assertEqual(harness.MENU_CLICKS, len(harness.MENU_CAPTURES) + 1)
+        self.assertIn('for seq, capture in enumerate(MENU_CAPTURES, 1):', source,
+                      'the loop must send one click per capture, numbered from 1')
+        self.assertIn('deck.send(MENU_CLICKS, args.confirm_key)', source,
+                      'the load confirmation must use the last reserved sequence, not a literal')
+        self.assertIn('deck.capture(capture)', source,
+                      'each reserved click has to be screenshotted, or the run cannot say which menu it stuck on')
+
+    def test_the_case_reports_the_scene_it_drove(self):
+        """A reported scene is only meaningful together with the commands that produced it."""
+        source = (ROOT / 'tools/deck_pool_ab.py').read_text()
+        self.assertIn("sampling['scene_driving'] = dict(commands=driven", source)
+        self.assertIn("wait_for_hold(child, sample_deadline, timing, start_frame, spec['hold'])", source,
+                      'the hold has to be waited out on the game frame clock, not a wall-clock guess')
+
+
 if __name__ == '__main__':
     unittest.main()
