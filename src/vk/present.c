@@ -261,8 +261,9 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
     vk.vkCmdClearColorImage(cb, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
     if (out) {
         // source rectangle: the game's crop (NVN WindowCrop; 0 size = the whole texture)
-        int sx = out->crop[0], sy = out->crop[1], sw = out->crop[2], sh = out->crop[3];
-        if (sx<0 || sy<0 || sw<=0 || sh<=0 || (uint64_t)sx+(uint64_t)sw>out->w || (uint64_t)sy+(uint64_t)sh>out->h) { sx = sy = 0; sw = (int)out->w; sh = (int)out->h; }
+        VkRect2D visible = vkp_visible_rect(out->w, out->h, out->crop);
+        int sx = visible.offset.x, sy = visible.offset.y;
+        int sw = (int)visible.extent.width, sh = (int)visible.extent.height;
         double scale = (double)extent.width / sw < (double)extent.height / sh ? (double)extent.width / sw : (double)extent.height / sh;
         int dw = (int)(sw * scale + 0.5), dh = (int)(sh * scale + 0.5), dx = ((int)extent.width - dw) / 2, dy = ((int)extent.height - dh) / 2;
         barrier(cb, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

@@ -1705,6 +1705,7 @@ static void *retire_thread(void *unused) {
         pc_writeback(j->fence);
         run_posts(j->ops, j->n);
         cpend_done(j->fence);
+        vkb_tex_lumbox_finish(j->slot);
         complete(j->fence);
         dead_reap(j->fence);
         free(j->ops);
@@ -2817,7 +2818,11 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     if (slot < 0) return n;   // the window is behind: this frame is dropped
     mtl_sub_begin();
     VkCommandBuffer cb = vkb_cmd();
-    vkb_image_use(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    int lum_sample = vkb_tex_lumbox_active(n);
+    VkPipelineStageFlags2 image_reads = VK_PIPELINE_STAGE_2_BLIT_BIT;
+    if (lum_sample) image_reads |= VK_PIPELINE_STAGE_2_COPY_BIT;
+    vkb_image_use(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image_reads, VK_ACCESS_2_TRANSFER_READ_BIT);
+    if (lum_sample) vkb_tex_lumbox_record(cb, im, n, t->serial);
     VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
         .dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -2825,8 +2830,25 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
     vk.vkCmdPipelineBarrier2(cb, &di);
-    VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)im->width, (int32_t)im->height, 1}},
-                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)im->width, (int32_t)im->height, 1}}};
+    static int crop_copy = -1;
+    if (crop_copy < 0) {
+        const char *e = getenv("TOTK_VK_CROP_COPY");
+        crop_copy = e && strcmp(e, "1") == 0;
+    }
+    // The full-size screenshot readback needs valid pixels outside the visible rectangle as well.
+    VkRect2D copied = vkp_copy_rect(im->width, im->height, crop_copy && !shot_wanted ? crop : NULL);
+    static VkRect2D previous_copy;
+    if (lum_sample && (copied.offset.x != previous_copy.offset.x || copied.offset.y != previous_copy.offset.y ||
+                       copied.extent.width != previous_copy.extent.width ||
+                       copied.extent.height != previous_copy.extent.height)) {
+        VLOG("present copy region %d,%d %ux%u of %ux%u", copied.offset.x, copied.offset.y,
+             copied.extent.width, copied.extent.height, im->width, im->height);
+        previous_copy = copied;
+    }
+    VkOffset3D lo = {copied.offset.x, copied.offset.y, 0};
+    VkOffset3D hi = {lo.x + (int32_t)copied.extent.width, lo.y + (int32_t)copied.extent.height, 1};
+    VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {lo, hi},
+                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {lo, hi}};
     vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_NEAREST);
     b.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT; b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT; b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
