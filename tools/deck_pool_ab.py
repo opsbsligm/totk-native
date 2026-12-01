@@ -323,11 +323,15 @@ def read_text_tail(path, budget):
 
     Read from the end so a long run's early lines cannot push the FIFO acknowledgements out of view, and so
     the harness does not hold a copy of a log it is also budgeting on disk.
+    A log past its budget fails the run: a truncated read here would hide the acknowledgements rather than
+    say the scene could not be checked.
     """
     if not path.is_file():
         return ''
     with path.open('rb') as stream:
         size = stream.seek(0, os.SEEK_END)
+        if size > MAX_LOG_BYTES:
+            raise RuntimeError(f'{path.name} passed its {MAX_LOG_BYTES} byte budget before the input check')
         offset = stream.seek(max(0, size - budget))
         if offset:
             stream.readline(size - offset)      # drop a partial first line
@@ -834,8 +838,9 @@ def run(args):
             wait_for_hold(child, sample_deadline, timing, start_frame, spec['hold'])
         # Prove the game echoed every driving command back with the axes it was sent. The four-number form used
         # to be written with RX/RY left at zero, so a camera pan became a walk and the report still named the
-        # scene it meant to measure.
-        ack = verify_input_ack(read_text_tail(case / 'launch.log', MAX_LOG_BYTES), driven)
+        # scene it meant to measure. The game writes what it accepts to its own log, not to the launcher's
+        # stdout: the pan2 case on the Deck shows 'stick=(-9000,0,0,0)' where the scene asked for a camera turn.
+        ack = verify_input_ack(read_text_tail(render_log, MAX_LOG_BYTES), driven)
         sampling['scene_driving'] = dict(commands=driven, accepted=ack['accepted'], rejected=ack['rejected'])
         ready = time.monotonic() + args.hud_settle_seconds
         wait_until(child, sample_deadline, lambda: time.monotonic() >= ready, 'the HUD settle interval')

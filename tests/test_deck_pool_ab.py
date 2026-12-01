@@ -428,6 +428,34 @@ class SceneDrivingTest(unittest.TestCase):
             self.assertLess(len(tail), 64)
             self.assertEqual(harness.read_text_tail(Path(name) / 'absent', 64), '')
 
+    def test_the_ack_reader_survives_a_log_line_written_mid_line(self):
+        """Taken from a Deck run: the game's log writer interleaves threads, so an ack can land mid-line.
+
+        The pan2 case asked for a camera turn and the game echoed stick=(-9000,0,0,0), i.e. the old harness
+        had moved the left stick; reading only whole lines would have missed the ack entirely.
+        """
+        log = ('[totk-gfx] [long frame] frame 3296 ([totk-input] seq=11 stick=(-9000,0,0,0) frame=3496 release=4396\n'
+               '[totk-audio] w[totk-input] seq=12 stick=(9000,0,0,0) frame=4585 release=5485\n')
+        ack = harness.input_ack(log)
+        self.assertEqual([row['axes'] for row in ack['accepted'] if 'axes' in row],
+                         [[-9000, 0, 0, 0], [9000, 0, 0, 0]])
+        pan = [harness.parse_stick_spec('11,0,0,-9000,0,900'), harness.parse_stick_spec('12,0,0,9000,0,900')]
+        with self.assertRaises(RuntimeError):
+            harness.verify_input_ack(log, pan)
+
+    def test_a_missing_game_log_says_the_scene_could_not_be_checked(self):
+        spec = harness.parse_stick_spec('5,0,0,9000,0,90')
+        with self.assertRaises(RuntimeError) as caught:
+            harness.verify_input_ack('', [spec])
+        self.assertIn('reported nothing', str(caught.exception))
+
+    def test_an_oversized_log_is_refused_rather_than_read_in_part(self):
+        with tempfile.TemporaryDirectory() as name:
+            log = Path(name) / 'ultratears.log'
+            log.write_bytes(b'x' * (harness.MAX_LOG_BYTES + 1))
+            with self.assertRaises(RuntimeError):
+                harness.read_text_tail(log, harness.MAX_LOG_BYTES)
+
 
 class StickSequenceGateTest(unittest.TestCase):
     """The game only accepts a newer sequence number, so a scene cannot reuse the menu clicks."""
