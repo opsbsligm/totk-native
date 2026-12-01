@@ -20,6 +20,8 @@ class LumlogWindow(unittest.TestCase):
 #include <string.h>
 static uint64_t draws;
 static uint64_t vkb_draw_count(void) { return draws; }
+// the region report the window flushes when it closes; this test is about the window
+static void lumlog_print_box_summary(void) {}
 '''
         driver = r'''
 int main(int argc, char **argv) {

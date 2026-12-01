@@ -1952,8 +1952,35 @@ enum { LUMBOX_COUNT = 4, LUMBOX_ASYNC_BYTES = 256 * 1024 };
 static uint32_t lumlog_boxes[LUMBOX_COUNT][4];
 
 static int lumlog_box_count(uint32_t width, uint32_t height);
-static void lumlog_print_box(uint64_t present, const uint32_t box[4], const uint8_t *data,
+static void lumlog_print_box(int index, uint64_t present, const uint32_t box[4], const uint8_t *data,
                              size_t row_bytes, int bgra);
+static void lumlog_print_box_summary(void);
+
+/* One region's own history: the frame-to-frame difference a whole-image mean cannot report, and the A,B,A repeat a
+   one-frame dropout leaves behind. The region means are compared against a threshold rather than reported only, so the
+   log states the flicker instead of leaving it to an offline pass; a joint jump (two regions, the same present) is the
+   signature of one shared source rather than two independent marks. */
+typedef struct {
+    double mean;        // the previous sampled frame
+    uint64_t hash, hash2;
+    uint64_t present;
+    unsigned jumps, repeats;
+    double max_delta;
+} lumlog_box_history;
+static lumlog_box_history g_box_history[LUMBOX_COUNT];
+static uint64_t g_box_jump_present;
+static unsigned g_box_jump_mask;
+static unsigned g_box_joint_frames;
+
+static double lumlog_box_jump_threshold(void) {
+    static double delta = -1;
+    if (delta < 0) {
+        const char *option = getenv("TOTK_LUMBOX_JUMP");
+        delta = option ? atof(option) : 0.01;
+        if (!(delta > 0)) delta = 0.01;
+    }
+    return delta;
+}
 
 static int lumlog_async(void) {
     static int enabled = -1;
@@ -1984,7 +2011,7 @@ static int lumlog_window(uint64_t present) {
     enum { WORLD_DRAWS = 2000, WORLD_SETTLE_FRAMES = 60 };
     static int initialized, world;
     static uint64_t start, count, last_present, last_draws;
-    static unsigned stable;
+    static unsigned stable, summarized;
     if (!initialized) {
         initialized = 1;
         const char *option = getenv("TOTK_LUMLOG");
@@ -2011,7 +2038,14 @@ static int lumlog_window(uint64_t present) {
         if (stable < WORLD_SETTLE_FRAMES) return 0;
         start = present;
     }
-    return present >= start && present - start < count;
+    if (!start) return 0;
+    if (present < start) return 0;
+    if (present - start < count) return 1;
+    if (!summarized) {   // once, when the window has passed: the log states the flicker rather than leaving it to be counted later
+        summarized = 1;
+        lumlog_print_box_summary();
+    }
+    return 0;
 }
 
 static int lumlog_is_red(const uint8_t *pixel, int bgra, unsigned minimum) {
@@ -2093,7 +2127,7 @@ void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
                 const uint32_t *box = lumlog_boxes[b];
                 if (!lumlog_box_fits(box, im->width, im->height)) continue;
                 size_t stride = (size_t)im->width * 4;
-                lumlog_print_box(present, box, px + box[1] * stride + (size_t)box[0] * 4, stride, bgra);
+                lumlog_print_box(b, present, box, px + box[1] * stride + (size_t)box[0] * 4, stride, bgra);
             }
         }
     }
@@ -2520,7 +2554,7 @@ static int lumlog_box_count(uint32_t width, uint32_t height) {
     return count;
 }
 
-static void lumlog_print_box(uint64_t present, const uint32_t box[4], const uint8_t *data,
+static void lumlog_print_box(int index, uint64_t present, const uint32_t box[4], const uint8_t *data,
                              size_t row_bytes, int bgra) {
     uint32_t w = box[2], h = box[3];
     uint64_t sum = 0;
@@ -2534,9 +2568,50 @@ static void lumlog_print_box(uint64_t present, const uint32_t box[4], const uint
             hash = lumlog_rgb_hash(hash, pixel, bgra);
         }
     }
-    VLOG("[lumbox] present %llu box %u:%u:%u:%u mean %.4f red %lld hash %016llx",
-         (unsigned long long)present, box[0], box[1], w, h,
-         sum / ((double)w * h * 3.0 * 255.0), red, (unsigned long long)hash);
+    double mean = sum / ((double)w * h * 3.0 * 255.0);
+    lumlog_box_history *history = &g_box_history[index];
+    double delta = history->present ? mean - history->mean : 0;
+    if (delta < 0) delta = -delta;
+    int up = history->present ? mean > history->mean : 0;
+    // A,B,A: this frame repeats the one before the previous, so the frame between them was the odd one out.
+    int repeat = history->hash2 && hash == history->hash2 && hash != history->hash;
+    int jump = history->present && delta >= lumlog_box_jump_threshold();
+    VLOG("[lumbox] present %llu box %u:%u:%u:%u mean %.4f red %lld hash %016llx delta %.4f%s%s",
+         (unsigned long long)present, box[0], box[1], w, h, mean, red, (unsigned long long)hash,
+         delta, jump ? " JUMP" : "", repeat ? " REPEAT" : "");
+    if (jump) {
+        history->jumps++;
+        if (delta > history->max_delta) history->max_delta = delta;
+        VLOG("[lumbox] present %llu region %d %s %.4f -> %.4f (%+.4f)", (unsigned long long)present, index,
+             up ? "brightened" : "darkened", history->mean, mean, mean - history->mean);
+        if (g_box_jump_present == present) g_box_jump_mask |= 1u << index;
+        else g_box_jump_present = present, g_box_jump_mask = 1u << index;
+        unsigned regions = 0;
+        for (unsigned mask = g_box_jump_mask; mask; mask >>= 1)
+            regions += mask & 1;
+        if (regions == 2) {   // reported once, when the second region of the frame jumped
+            g_box_joint_frames++;
+            VLOG("[lumbox] present %llu JOINT jump over %u regions: one source upstream, not separate marks",
+                 (unsigned long long)present, regions);
+        }
+    }
+    if (repeat) history->repeats++;
+    history->hash2 = history->hash;
+    history->hash = hash;
+    history->mean = mean;
+    history->present = present;
+}
+
+/* The summary an offline pass would otherwise reconstruct: per region how often it jumped and how often the frame
+   before the previous one came back, plus the count of frames where more than one region moved together. */
+static void lumlog_print_box_summary(void) {
+    for (int i = 0; i < LUMBOX_COUNT; i++) {
+        const lumlog_box_history *history = &g_box_history[i];
+        if (!history->present) continue;
+        VLOG("[lumbox] region %d summary: %u jumps (largest %.4f), %u repeats of the frame before the previous",
+             i, history->jumps, history->max_delta, history->repeats);
+    }
+    VLOG("[lumbox] %u frames had two regions jump together", g_box_joint_frames);
 }
 
 // The recording thread owns a slot until submit. The retire thread reads its copy after the timeline wait,
@@ -2549,7 +2624,7 @@ typedef struct {
     VkFormat format;
     uint32_t count;
     int bgra;
-    struct { uint32_t box[4], offset; } region[LUMBOX_COUNT];
+    struct { uint32_t box[4], offset; int index; } region[LUMBOX_COUNT];
 } lumlog_readback;
 static lumlog_readback lumlog_slots[VKB_SLOTS];
 static VkBuffer lumlog_buffer;
@@ -2635,6 +2710,7 @@ void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im, uint64_t pre
         uint32_t pos = sample.count++;
         memcpy(sample.region[pos].box, box, sizeof sample.region[pos].box);
         sample.region[pos].offset = bytes;
+        sample.region[pos].index = i;
         copies[pos] = (VkBufferImageCopy){
             .bufferOffset = bytes, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
             .imageOffset = {(int32_t)box[0], (int32_t)box[1], 0},
@@ -2687,8 +2763,8 @@ void vkb_tex_lumbox_finish(int slot) {
          (unsigned long long)sample->image_serial, sample->width, sample->height, (unsigned)sample->format);
     for (uint32_t i = 0; i < sample->count; i++) {
         const uint32_t *box = sample->region[i].box;
-        lumlog_print_box(sample->present, box, sample->pixels + sample->region[i].offset,
-                         (size_t)box[2] * 4, sample->bgra);
+        lumlog_print_box(sample->region[i].index, sample->present, box,
+                         sample->pixels + sample->region[i].offset, (size_t)box[2] * 4, sample->bgra);
     }
     sample->count = 0;
 }
