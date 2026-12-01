@@ -51,6 +51,13 @@ int main(void) {
     assert(lumlog_box_fits(rock, 1280, 720) && lumlog_box_fits(far, 1280, 720));
     assert(lumlog_box_bytes(rock, 256 * 1024) == 8 * 8 * 4);
     assert(lumlog_box_bytes(rock, 8 * 8 * 4 - 1) == 0);
+    // One slot has to hold every region requested for this present: two 8x8 boxes need 512 bytes, rounded up
+    // to the non-coherent atom so invalidating one slot cannot invalidate a copy still in flight. A budget of
+    // zero would skip every region and leave the flicker judgement with no rows to read.
+    assert(lumlog_box_span(1280, 720, 64) == 512);
+    assert(lumlog_box_span(1280, 720, 1) == 512);
+    // The set used on the Deck: four 256x192 regions all have to fit one present, or a region stops testifying.
+    assert(4u * 256u * 192u * 4u <= LUMBOX_ASYNC_MAX);
     assert(lumlog_box_count(1280, 720) == 2);
     assert(!memcmp(lumlog_boxes[0], rock, sizeof rock) && !memcmp(lumlog_boxes[1], far, sizeof far));
 
@@ -73,6 +80,7 @@ int main(void) {
         body = prefix + between(source, 'enum { LUMBOX_COUNT', 'static int lumlog_async(void)') \
             + between(source, 'static int lumlog_read_number(', 'void vkb_tex_lumlog(') \
             + function(source, 'static int lumlog_box_count(uint32_t width, uint32_t height) {') \
+            + function(source, 'static uint32_t lumlog_box_span(uint32_t width, uint32_t height, uint32_t atom) {') \
             + between(source, DEFINITION, '// The recording thread owns a slot until submit') + driver
 
         with tempfile.TemporaryDirectory(prefix='totk-lumbox-') as directory:
@@ -96,6 +104,16 @@ int main(void) {
         summaries = re.findall(r'region (\d) summary: (\d+) jumps \(largest ([\d.]+)\), (\d+) repeats', log)
         self.assertEqual(sorted(summaries), [('0', '2', '0.1961', '1'), ('1', '2', '0.1961', '1')])
         self.assertIn('2 frames had two regions jump together', log)
+
+    def test_budget_is_computed_before_the_first_region_is_placed(self):
+        """A zero budget would drop every region, which reads as a region that never changed."""
+        source = (ROOT / 'src/gfx/vkb_tex.c').read_text()
+        record = function(source, 'void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im,')
+        self.assertLess(record.index('lumlog_box_span('), record.index('lumlog_box_bytes('))
+        # the buffer is sized from the same budget, so a slot cannot hold less than one present records
+        init = function(source, 'static int lumlog_init_readback(void) {')
+        self.assertIn('VKB_SLOTS * lumlog_box_budget', init)
+        self.assertNotIn('LUMBOX_ASYNC_BYTES', source)
 
 if __name__ == '__main__':
     unittest.main()
