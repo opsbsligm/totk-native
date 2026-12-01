@@ -1960,8 +1960,6 @@ static uint32_t lumlog_box_budget;   // one slot's bytes, from the configured re
 static int lumlog_box_count(uint32_t width, uint32_t height);
 static void lumlog_print_box(int index, uint64_t present, const uint32_t box[4], const uint8_t *data,
                              size_t row_bytes, int bgra);
-static uint32_t lumlog_box_span(uint32_t width, uint32_t height, uint32_t atom);
-
 static void lumlog_print_box_summary(void);
 
 /* One region's own history: the frame-to-frame difference a whole-image mean cannot report, and the A,B,A repeat a
@@ -2074,25 +2072,6 @@ static int lumlog_box_fits(const uint32_t box[4], uint32_t width, uint32_t heigh
 static uint32_t lumlog_box_bytes(const uint32_t box[4], uint32_t available) {
     uint64_t pixels = (uint64_t)box[2] * box[3];
     return pixels <= available / 4 ? (uint32_t)pixels * 4 : 0;
-}
-
-/* One slot's bytes: what the configured regions actually need, rounded up to `atom` so a non-coherent
-   invalidation of one slot cannot invalidate a copy still in flight, and capped so a mistyped box cannot ask for
-   hundreds of megabytes of host memory. Called before the first region is placed, since a region that does not fit
-   an uncomputed zero budget would be reported as too large rather than as never measured. */
-static uint32_t lumlog_box_span(uint32_t width, uint32_t height, uint32_t atom) {
-    if (!lumlog_box_budget) {
-        uint64_t bytes = 0;
-        for (int i = 0; i < lumlog_box_count(width, height); i++)
-            bytes += (uint64_t)lumlog_boxes[i][2] * lumlog_boxes[i][3] * 4;
-        if (bytes > LUMBOX_ASYNC_MAX) bytes = LUMBOX_ASYNC_MAX;
-        // Round after capping: the non-coherent path rejects a slot that is not a whole number of atoms.
-        if (atom > 1) bytes = (bytes + atom - 1) / atom * atom;
-        lumlog_box_budget = (uint32_t)bytes;
-        VLOG("[lumbox] readback budget: %u KiB per present for %u region(s)",
-             lumlog_box_budget / 1024, lumlog_box_count(width, height));
-    }
-    return lumlog_box_budget;
 }
 
 void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
@@ -2579,6 +2558,25 @@ static int lumlog_box_count(uint32_t width, uint32_t height) {
         if (entry) entry++;
     }
     return count;
+}
+
+/* One slot's bytes: what the configured regions actually need, rounded up to `atom` so a non-coherent
+   invalidation of one slot cannot invalidate a copy still in flight, and capped so a mistyped box cannot ask for
+   hundreds of megabytes of host memory. Called before the first region is placed, since a region that does not fit
+   an uncomputed zero budget would be reported as too large rather than as never measured. */
+static uint32_t lumlog_box_span(uint32_t width, uint32_t height, uint32_t atom) {
+    if (!lumlog_box_budget) {
+        uint64_t bytes = 0;
+        for (int i = 0; i < lumlog_box_count(width, height); i++)
+            bytes += (uint64_t)lumlog_boxes[i][2] * lumlog_boxes[i][3] * 4;
+        if (bytes > LUMBOX_ASYNC_MAX) bytes = LUMBOX_ASYNC_MAX;
+        // Round after capping: the non-coherent path rejects a slot that is not a whole number of atoms.
+        if (atom > 1) bytes = (bytes + atom - 1) / atom * atom;
+        lumlog_box_budget = (uint32_t)bytes;
+        VLOG("[lumbox] readback budget: %u KiB per present for %u region(s)",
+             lumlog_box_budget / 1024, lumlog_box_count(width, height));
+    }
+    return lumlog_box_budget;
 }
 
 static void lumlog_print_box(int index, uint64_t present, const uint32_t box[4], const uint8_t *data,

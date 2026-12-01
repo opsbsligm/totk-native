@@ -80,6 +80,7 @@ int main(void) {
         body = prefix + between(source, 'enum { LUMBOX_COUNT', 'static int lumlog_async(void)') \
             + between(source, 'static int lumlog_read_number(', 'void vkb_tex_lumlog(') \
             + function(source, 'static int lumlog_box_count(uint32_t width, uint32_t height) {') \
+            + function(source, 'static uint32_t lumlog_box_span(uint32_t width, uint32_t height, uint32_t atom) {') \
             + between(source, DEFINITION, '// The recording thread owns a slot until submit') + driver
 
         with tempfile.TemporaryDirectory(prefix='totk-lumbox-') as directory:
