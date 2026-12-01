@@ -1948,12 +1948,20 @@ static void memlog(uint64_t present) {
     }
 }
 
-enum { LUMBOX_COUNT = 4, LUMBOX_ASYNC_BYTES = 256 * 1024 };
+// The ceiling for one present's sampled regions, four 256x192 RGBA boxes at 768 KiB. The readback buffer is sized
+// to what the requested regions actually need, so a large box costs what it costs; a region only goes unsampled
+// past this ceiling, and the log says which. Dropping one silently would leave its rows absent and read as a region
+// that did not change - the opposite of what the flicker judgement needs.
+enum { LUMBOX_COUNT = 4, LUMBOX_ASYNC_MAX = 2 * 1024 * 1024 };
 static uint32_t lumlog_boxes[LUMBOX_COUNT][4];
+static unsigned lumlog_box_dropped;
+static uint32_t lumlog_box_budget;   // one slot's bytes, from the configured regions
 
 static int lumlog_box_count(uint32_t width, uint32_t height);
 static void lumlog_print_box(int index, uint64_t present, const uint32_t box[4], const uint8_t *data,
                              size_t row_bytes, int bgra);
+static uint32_t lumlog_box_span(uint32_t width, uint32_t height, uint32_t atom);
+
 static void lumlog_print_box_summary(void);
 
 /* One region's own history: the frame-to-frame difference a whole-image mean cannot report, and the A,B,A repeat a
@@ -2066,6 +2074,25 @@ static int lumlog_box_fits(const uint32_t box[4], uint32_t width, uint32_t heigh
 static uint32_t lumlog_box_bytes(const uint32_t box[4], uint32_t available) {
     uint64_t pixels = (uint64_t)box[2] * box[3];
     return pixels <= available / 4 ? (uint32_t)pixels * 4 : 0;
+}
+
+/* One slot's bytes: what the configured regions actually need, rounded up to `atom` so a non-coherent
+   invalidation of one slot cannot invalidate a copy still in flight, and capped so a mistyped box cannot ask for
+   hundreds of megabytes of host memory. Called before the first region is placed, since a region that does not fit
+   an uncomputed zero budget would be reported as too large rather than as never measured. */
+static uint32_t lumlog_box_span(uint32_t width, uint32_t height, uint32_t atom) {
+    if (!lumlog_box_budget) {
+        uint64_t bytes = 0;
+        for (int i = 0; i < lumlog_box_count(width, height); i++)
+            bytes += (uint64_t)lumlog_boxes[i][2] * lumlog_boxes[i][3] * 4;
+        if (bytes > LUMBOX_ASYNC_MAX) bytes = LUMBOX_ASYNC_MAX;
+        // Round after capping: the non-coherent path rejects a slot that is not a whole number of atoms.
+        if (atom > 1) bytes = (bytes + atom - 1) / atom * atom;
+        lumlog_box_budget = (uint32_t)bytes;
+        VLOG("[lumbox] readback budget: %u KiB per present for %u region(s)",
+             lumlog_box_budget / 1024, lumlog_box_count(width, height));
+    }
+    return lumlog_box_budget;
 }
 
 void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
@@ -2612,6 +2639,10 @@ static void lumlog_print_box_summary(void) {
              i, history->jumps, history->max_delta, history->repeats);
     }
     VLOG("[lumbox] %u frames had two regions jump together", g_box_joint_frames);
+    // A region that never got copied cannot testify: say so, or the jump counts above read as a clean scene.
+    if (lumlog_box_dropped)
+        VLOG("[lumbox] %u region samples were dropped for want of budget: their rows are absent, not unchanged",
+             lumlog_box_dropped);
 }
 
 // The recording thread owns a slot until submit. The retire thread reads its copy after the timeline wait,
@@ -2636,12 +2667,13 @@ static int lumlog_init_readback(void) {
     static int initialized;
     if (initialized) return lumlog_mapped != NULL;
     initialized = 1;
+    if (!lumlog_box_budget) return 0;   // sized by vkb_tex_lumbox_record before any region is placed
 
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkBufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = (VkDeviceSize)VKB_SLOTS * LUMBOX_ASYNC_BYTES,
+        .size = (VkDeviceSize)VKB_SLOTS * lumlog_box_budget,
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     };
     if (vk.vkCreateBuffer(vkc.device, &info, NULL, &buffer) != VK_SUCCESS) goto fail;
@@ -2653,7 +2685,7 @@ static int lumlog_init_readback(void) {
         lumlog_coherent = 1;
     } else {
         // Non-coherent invalidation must cover only the completed slot, not the copies still in flight.
-        if (LUMBOX_ASYNC_BYTES % vkc.props.limits.nonCoherentAtomSize) goto fail;
+        if (lumlog_box_budget % vkc.props.limits.nonCoherentAtomSize) goto fail;
         type = memory_type(req.memoryTypeBits, cached);
         if (type == UINT32_MAX) goto fail;
     }
@@ -2687,6 +2719,7 @@ void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im, uint64_t pre
     int bgra = im->format == VK_FORMAT_B8G8R8A8_UNORM || im->format == VK_FORMAT_B8G8R8A8_SRGB;
     if (!bgra && im->format != VK_FORMAT_R8G8B8A8_UNORM && im->format != VK_FORMAT_R8G8B8A8_SRGB) return;
     if (im->depth != 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return;
+    if (!lumlog_box_span(im->width, im->height, vkc.props.limits.nonCoherentAtomSize)) return;
 
     lumlog_readback sample = {
         .present = present, .bgra = bgra, .texture_serial = texture_serial, .image_serial = im->serial,
@@ -2698,12 +2731,14 @@ void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im, uint64_t pre
     for (int i = 0; i < count; i++) {
         const uint32_t *box = lumlog_boxes[i];
         if (!lumlog_box_fits(box, im->width, im->height)) continue;
-        uint32_t size = lumlog_box_bytes(box, LUMBOX_ASYNC_BYTES - bytes);
+        uint32_t size = lumlog_box_bytes(box, lumlog_box_budget - bytes);
         if (!size) {
-            static int warned;
-            if (!warned) {
-                warned = 1;
-                VLOG("[lumbox] skipping a box outside the 256 KiB per-present budget");
+            lumlog_box_dropped++;
+            static unsigned warned;
+            if (!(warned & 1u << i)) {   // once per region: the same box would otherwise repeat at every present
+                warned |= 1u << i;
+                VLOG("[lumbox] region %d (%ux%u) does not fit the %u KiB budget of one present: not sampled",
+                     i, box[2], box[3], (lumlog_box_budget - bytes) / 1024);
             }
             continue;
         }
@@ -2721,7 +2756,7 @@ void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im, uint64_t pre
     if (!sample.count || !lumlog_init_readback()) return;
 
     int slot = vkb_slot();
-    VkDeviceSize offset = (VkDeviceSize)slot * LUMBOX_ASYNC_BYTES;
+    VkDeviceSize offset = (VkDeviceSize)slot * lumlog_box_budget;
     sample.pixels = lumlog_mapped + offset;
     for (uint32_t i = 0; i < sample.count; i++) copies[i].bufferOffset += offset;
     vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, lumlog_buffer, sample.count, copies);
@@ -2750,8 +2785,8 @@ void vkb_tex_lumbox_finish(int slot) {
         VkMappedMemoryRange range = {
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
             .memory = lumlog_memory,
-            .offset = (VkDeviceSize)slot * LUMBOX_ASYNC_BYTES,
-            .size = LUMBOX_ASYNC_BYTES,
+            .offset = (VkDeviceSize)slot * lumlog_box_budget,
+            .size = lumlog_box_budget,
         };
         if (vk.vkInvalidateMappedMemoryRanges(vkc.device, 1, &range) != VK_SUCCESS) {
             sample->count = 0;
