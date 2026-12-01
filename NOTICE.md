@@ -6,6 +6,8 @@
 
 Linux 依赖源、版本和下载摘要在 `tools/build_deps.sh`；Python 依赖的精确版本与 wheel 摘要在 `requirements-build.lock`。Dockerfile 固定基础镜像摘要，Ubuntu 系统包从该发行版的安全更新源安装；这保证源码输入与构建流程可追溯，不承诺每次系统包更新后仍逐字节生成相同二进制。
 
+Linux 纹理子分配集成 AMD Vulkan Memory Allocator v3.3.0。发行包随附原版 MIT 许可 `licenses/dependencies/VulkanMemoryAllocator-MIT.txt`。
+
 个人游戏包附带当前精确 Git 提交的 `source.tar.gz` 和来源说明。该源码归档不包含游戏生成代码、ROM、系统字体或其他私有输入。构建目录和个人游戏包不提交到本仓，不作为 CI 制品发布。
 
 ## Application control bar

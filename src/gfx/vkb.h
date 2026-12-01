@@ -34,6 +34,7 @@ uint64_t vkb_worker_draw_count(void);   // draws and dispatches recorded by the 
 // Destroys a view / an image and its memory once the GPU has finished every submission that may use them: the one being
 // recorded now included (its earlier commands may already refer to them).
 void vkb_destroy_later(VkImageView view, VkImage img, VkDeviceMemory mem);
+void vkb_destroy_texture_later(VkImage img, VkDeviceMemory mem, void *allocation);
 // A sampler the game's sampler pool re-registered (vkb_draw.c): the same deferral, so that re-registering one does not
 // stop the game thread for the whole GPU. Samplers given up so far, for the per-frame log line.
 void vkb_destroy_sampler_later(VkSampler s);
@@ -68,6 +69,7 @@ typedef struct vkb_image {
     nvn_texdesc d;
     VkImage img;
     VkDeviceMemory mem;
+    void *allocation;              // image suballocation, null for a stand-alone VkDeviceMemory
     VkFormat format;
     VkImageAspectFlags aspect;
     VkImageLayout layout;          // the whole image's current layout (replay thread)
