@@ -39,6 +39,13 @@ APPID = 4131851805          # this game's Deck library entry (the signed value i
 MAX_LOG_BYTES = 20 * 2**20  # a runaway log aborts the sample rather than filling the volume
 MAX_TSV_BYTES = 32 * 2**20
 MIN_FREE_BYTES = 2 * 2**30
+# The longest hold the game's FIFO parser accepts (src/host/overrides_input.c). The harness refuses a longer one
+# up front so a typo says so before the run, not as a scene that silently never happened.
+MAX_STICK_HOLD = 1800
+# The clicks the harness spends on the save menus before a scene runs. The game only accepts a strictly newer
+# FIFO sequence, so these are the sequence numbers a scene must not reuse.
+MENU_CAPTURES = ('01-continue.png', '02-select-save.png', '03-confirm-load.png')
+MENU_CLICKS = len(MENU_CAPTURES) + 1        # plus the load confirmation
 MENU_SETTLE_FRAMES = 100
 WORLD_MIN_DRAWS = 2001
 WORLD_DRAW_WINDOW = 120
@@ -169,8 +176,10 @@ class Deck:
         self.write_command(f'{sequence}:{key}*10\n')
 
     def stick(self, sequence, lx=0, ly=0, rx=0, ry=0, hold=60):
-        """Hold the sticks (int16 units) for `hold` frames. TOTK walks Link with the left stick only —
-        the d-pad opens menus but never moves him — so a scene that explores needs this channel."""
+        """Hold either stick (int16 units) for `hold` frames. TOTK walks Link with the left stick and looks
+        around with the right one -- the d-pad opens menus but never moves him -- so a scene that explores or
+        pans the camera needs this channel. The hold is the game's own frame count, and the game releases the
+        stick by itself when it expires."""
         self.write_command(f'{sequence}:A,{lx},{ly},{rx},{ry}*{hold}\n')
 
     def device_sample(self):
@@ -256,6 +265,97 @@ def arm_env(items, baseline):
             raise SystemExit(f'--env {key}: the harness sets this variable itself, an arm may not override it')
         extra[key] = value
     return extra
+
+
+def parse_stick_spec(entry):
+    """One --stick entry: `SEQ,LX,LY,HOLD` or `SEQ,LX,LY,RX,RY,HOLD`.
+
+    The game's FIFO carries all four stick axes, so a scene that looks around drives the right stick. The
+    harness once parsed only four numbers and dropped RX/RY on the floor, which made a camera-pan arm
+    quietly become 'walk forward full-stick for thirty seconds' -- the measured scene was not the scene
+    named in the report. Both forms are accepted so an older call still means what it always meant (the
+    left stick only, hence the four-number form is documented that way), and anything else is a hard stop
+    rather than another silent read.
+    """
+    try:
+        parts = [int(value) for value in entry.split(',')]
+    except ValueError:
+        raise SystemExit(f'--stick wants comma-separated numbers, got {entry!r}')
+    if len(parts) == 4:
+        seq, lx, ly, hold = parts
+        rx = ry = 0
+    elif len(parts) == 6:
+        seq, lx, ly, rx, ry, hold = parts
+    else:
+        raise SystemExit(f'--stick wants SEQ,LX,LY,HOLD or SEQ,LX,LY,RX,RY,HOLD, got {entry!r}')
+    for name, value in zip(('LX', 'LY', 'RX', 'RY'), (lx, ly, rx, ry)):
+        if not -32767 <= value <= 32767:
+            raise SystemExit(f'--stick {name}={value}: the game reads a stick as int16 units, keep it within +-32767')
+    if not 1 <= hold <= MAX_STICK_HOLD:      # the game refuses a hold it considers a runaway
+        raise SystemExit(f'--stick HOLD={hold}: the game accepts 1..{MAX_STICK_HOLD} frames')
+    return dict(seq=seq, lx=lx, ly=ly, rx=rx, ry=ry, hold=hold)
+
+
+def input_ack(log_text):
+    """What the game said about the FIFO lines this run wrote, read back from its own log.
+
+    The game logs one line per accepted command and one per rejected line, so the harness can prove a
+    scene-driving command arrived with the axes it sent instead of trusting that a write() succeeded --
+    a short write to a pipe looks identical to a command the game threw away.
+    """
+    accepted, rejected = [], 0
+    for line in log_text.splitlines():
+        if '[totk-input] rejected command' in line:
+            rejected += 1
+            continue
+        match = re.search(r'\[totk-input\] seq=(\d+) stick=\((-?\d+),(-?\d+),(-?\d+),(-?\d+)\)', line)
+        if match:
+            accepted.append(dict(seq=int(match.group(1)), axes=[int(match.group(n)) for n in range(2, 6)]))
+            continue
+        match = re.search(r'\[totk-input\] seq=(\d+) key=([A-Z]+) ', line)
+        if match:
+            accepted.append(dict(seq=int(match.group(1)), key=match.group(2)))
+    return dict(accepted=accepted, rejected=rejected)
+
+
+def read_text_tail(path, budget):
+    """The last `budget` bytes of a log the game is still writing, decoded leniently.
+
+    Read from the end so a long run's early lines cannot push the FIFO acknowledgements out of view, and so
+    the harness does not hold a copy of a log it is also budgeting on disk.
+    """
+    if not path.is_file():
+        return ''
+    with path.open('rb') as stream:
+        size = stream.seek(0, os.SEEK_END)
+        offset = stream.seek(max(0, size - budget))
+        if offset:
+            stream.readline(size - offset)      # drop a partial first line
+        return stream.read().decode('utf-8', 'replace')
+
+
+def wait_for_hold(child, deadline, timing, start_frame, hold):
+    """Wait out a stick hold on the game's own frame clock rather than a wall-clock guess.
+
+    The game releases a held stick after `hold` of its frames, so a fixed sleep both overruns a 60 fps run and
+    falls short of a stalled one; the frame counter says when the stick is actually back at rest.
+    """
+    target = start_frame + hold + 1
+    return wait_until(child, deadline, lambda: last_frame(timing) >= target,
+                      f'the stick hold to expire (frame {target})')
+
+
+def verify_input_ack(log_text, driven):
+    """Refuse a scene whose driving commands the game did not echo back exactly as sent."""
+    ack = input_ack(log_text)
+    for spec in driven:
+        want = dict(seq=spec['seq'], axes=[spec['lx'], spec['ly'], spec['rx'], spec['ry']])
+        if want not in ack['accepted']:
+            seen = [row for row in ack['accepted'] if row.get('seq') == spec['seq']]
+            raise RuntimeError(f'the game did not accept stick command {want} as sent; it reported {seen or "nothing"}')
+    if ack['rejected']:
+        raise RuntimeError(f'the game rejected {ack["rejected"]} FIFO line(s); the scene is not the scene requested')
+    return ack
 
 
 def thread_cpu(pid):
@@ -700,13 +800,13 @@ def run(args):
         deck.capture('00-title.png')
         timing = case / 'frame-timing.tsv'
         render_log = case / 'data/ultratears/ultratears.log'
-        for seq, capture in enumerate(('01-continue.png', '02-select-save.png', '03-confirm-load.png'), 1):
+        for seq, capture in enumerate(MENU_CAPTURES, 1):
             deck.send(seq, args.confirm_key)
             target = last_frame(timing) + MENU_SETTLE_FRAMES
             wait_until(child, sample_deadline, lambda: last_frame(timing) >= target, 'the next save menu')
             deck.capture(capture)
         before_load = last_frame(timing)
-        deck.send(4, args.confirm_key)
+        deck.send(MENU_CLICKS, args.confirm_key)
         offset = render_log.stat().st_size if render_log.is_file() else 0
         time.sleep(args.load_seconds)
         if args.min_scene_draws:
@@ -718,10 +818,25 @@ def run(args):
             sampling['world_render_window'] = wait_until(child, sample_deadline, world_window,
                                                          'a full gameplay render window after loading the save')
         # Deterministic scene driving (development FIFO only): every --stick entry runs here, in order, before the sample.
-        for entry in getattr(args, 'stick', []):
-            seq, lx, ly, hold = (int(value) for value in entry.split(','))
-            deck.stick(seq + 1, lx=lx, ly=ly, hold=hold)
-            time.sleep(hold / 30 + 1)           # let the hold elapse at the game's own frame clock
+        driven = [parse_stick_spec(entry) for entry in getattr(args, 'stick', [])]
+        # The game only accepts a FIFO sequence number newer than the last one it read, and the four save-menu
+        # clicks already used 1..4, so a scene must ask for 5 and up, in order.
+        sent = []
+        for spec in driven:
+            lowest = (sent[-1] if sent else MENU_CLICKS) + 1
+            if spec['seq'] < lowest:
+                raise SystemExit(f'--stick seq={spec["seq"]}: the menu clicks used 1..{MENU_CLICKS} and later '
+                                 f'commands need {lowest} or up, in order')
+            sent.append(spec['seq'])
+            start_frame = last_frame(timing)
+            deck.stick(spec['seq'], lx=spec['lx'], ly=spec['ly'], rx=spec['rx'], ry=spec['ry'],
+                       hold=spec['hold'])
+            wait_for_hold(child, sample_deadline, timing, start_frame, spec['hold'])
+        # Prove the game echoed every driving command back with the axes it was sent. The four-number form used
+        # to be written with RX/RY left at zero, so a camera pan became a walk and the report still named the
+        # scene it meant to measure.
+        ack = verify_input_ack(read_text_tail(case / 'launch.log', MAX_LOG_BYTES), driven)
+        sampling['scene_driving'] = dict(commands=driven, accepted=ack['accepted'], rejected=ack['rejected'])
         ready = time.monotonic() + args.hud_settle_seconds
         wait_until(child, sample_deadline, lambda: time.monotonic() >= ready, 'the HUD settle interval')
         deck.capture('03-world-before-sample.png' if args.min_scene_draws else '04-before-sample.png')
@@ -825,11 +940,13 @@ def main():
     run_parser.add_argument('--gpu-passprof-after', type=int, default=0, metavar='SECONDS',
                             help='open a GPU timestamp window over the render passes this many seconds into the run '
                                  '(diagnostic run; the game reports the window by pass kind)')
-    run_parser.add_argument('--stick', action='append', default=[], metavar='SEQ,LX,LY,HOLD',
-                            help='hold the left stick (int16 units) for HOLD frames, run after the load and before '
-                                 'the sample; repeatable, run in order. TOTK moves Link with the stick only, so a '
-                                 'scene that explores (and redraws the map) needs these. Start SEQ at 4; the harness '
-                                 'adds one to leave room for the load confirmation in the FIFO log.')
+    run_parser.add_argument('--stick', action='append', default=[], metavar='SEQ,LX,LY[,RX,RY],HOLD',
+                            help='hold a stick (int16 units) for HOLD frames, run after the load and before the '
+                                 'sample; repeatable, run in order. TOTK moves Link with the left stick and turns '
+                                 'the camera with the right one, so a scene that explores or looks around needs the '
+                                 'six-number form. Start SEQ above %d, the menu clicks the harness sends first. The '
+                                 'run fails if the game does not echo a command back with the axes it was sent.'
+                                 % MENU_CLICKS)
     run_parser.add_argument('--env', action='append', default=[], metavar='KEY=VALUE',
                             help='extra environment variable for the game, repeatable, for an A/B arm of one '
                                  'development switch (e.g. TOTK_VK_NO_LOCAL_BARRIER=1). Names already set by the '
