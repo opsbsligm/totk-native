@@ -21,7 +21,9 @@ class VpoolRetirement(unittest.TestCase):
         gate = backend[backend.index('static int g_pool_copies = -1;'):backend.index('static const pool_ent *pool_find(uintptr_t addr, uint64_t len);', backend.index('static int g_pool_copies = -1;'))]
         registration = backend[backend.index('void mtl_pool_add('):backend.index('static void destroy_later(VkImageView view', backend.index('void mtl_pool_add('))]
         importing = backend[backend.index('static int import_host('):backend.index('// Pinned adaptation:', backend.index('static int import_host('))]
-        pool_type = backend[backend.index('typedef struct { uintptr_t lo, hi, base;'):backend.index('static pool_ent *g_pools;')]
+        pool_type = backend[backend.index('typedef struct pc_ordered_upload '):backend.index('static pool_ent *g_pools;')]
+        upload_type = backend[backend.index('enum { PC_SNAP_MAX'):backend.index('static pc_range *g_pc_pend;')]
+        upload_cleanup = backend[backend.index('static void pc_free_uploads('):backend.index('// A range belongs to the live pool')]
         jobs = hle[hle.index('enum { XJ_SUBMIT = 1,'):hle.index('#define XQ')]
         limits = hle[hle.index('enum { XPOOLS = '):hle.index('static struct { uintptr_t lo, hi; } g_xpool')]
         release = hle[hle.rindex('static void x_poolrel('):hle.index('static void x_pool_reuse(', hle.rindex('static void x_poolrel('))]
@@ -243,6 +245,10 @@ int main(void) {
     g_ok=1;guest=mmap(NULL,0x10000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(guest!=MAP_FAILED);
     g_linux_guest_lo=(uintptr_t)guest;g_linux_guest_hi=(uintptr_t)guest+0x10000;
     memset(guest,0x73,0x10000);mtl_pool_add(guest,0x10000);
+    // The production deletion path also owns the linked upload ranges. LeakSanitizer checks that both are freed.
+    assert(g_npools==1 && !g_pools[0].uploads);
+    g_pools[0].uploads=calloc(1,sizeof *g_pools[0].uploads);assert(g_pools[0].uploads);
+    g_pools[0].uploads->next=calloc(1,sizeof *g_pools[0].uploads);assert(g_pools[0].uploads->next);
     p=(pool_t){.magic=MAGIC('P','O','O','L'),.mem=guest,.size=0x10000};
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p);
     assert(mapped(guest) && plat_decommit_guest((uintptr_t)guest,0x10000,0)==1 && *(unsigned char *)guest==0x73);
@@ -306,7 +312,8 @@ int main(void) {
 '''
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
             source, binary = Path(folder)/'retirement.c', Path(folder)/'retirement'
-            source.write_text(prefix.replace('PRODUCTION_POOL_TYPE',pool_type).replace('POOL_COPIES_GATE',gate)+vm+importing+registration+deletion+retirement+jobs+limits+queue+release+finalizer+
+            pool_support = pool_type + upload_type + upload_cleanup
+            source.write_text(prefix.replace('PRODUCTION_POOL_TYPE',pool_support).replace('POOL_COPIES_GATE',gate)+vm+importing+registration+deletion+retirement+jobs+limits+queue+release+finalizer+
                               suffix.replace('REPLAY_POOL_RELEASE', replay))
             command = ['clang','-std=gnu17','-O1','-g','-pthread','-ffunction-sections','-fdata-sections',
                        '-fsanitize=address,undefined','-fno-sanitize-recover=all','-Wl,--gc-sections',
