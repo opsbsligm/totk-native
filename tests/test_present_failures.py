@@ -1,5 +1,6 @@
 """Fault-inject driver enumeration failures into the actual swapchain builder."""
 from pathlib import Path
+import os
 import shlex
 import subprocess
 import tempfile
@@ -19,14 +20,22 @@ int vk_check(VkResult r,const char *what) {(void)what;return r==VK_SUCCESS;}
 void nd_control_device_reset(void) {}
 void nd_fsr_shutdown(void) {}
 static VkResult caps(VkPhysicalDevice d,VkSurfaceKHR s,VkSurfaceCapabilitiesKHR *c) {
- (void)d;(void)s;memset(c,0,sizeof *c);c->currentExtent=(VkExtent2D){1280,800};c->minImageCount=2;return VK_SUCCESS;
+ (void)d;(void)s;memset(c,0,sizeof *c);c->currentExtent=(VkExtent2D){1280,800};c->minImageCount=2;
+ c->supportedUsageFlags=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+ if(scenario==5)c->supportedUsageFlags|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+ return VK_SUCCESS;
 }
 static VkResult formats(VkPhysicalDevice d,VkSurfaceKHR s,uint32_t *n,VkSurfaceFormatKHR *f) {
  (void)d;(void)s;if(scenario==1)return VK_ERROR_SURFACE_LOST_KHR;
  *n=1;if(f) {if(scenario==2)return VK_ERROR_SURFACE_LOST_KHR;*f=(VkSurfaceFormatKHR){VK_FORMAT_B8G8R8A8_UNORM,VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};}return VK_SUCCESS;
 }
 static VkResult modes(VkPhysicalDevice d,VkSurfaceKHR s,uint32_t *n,VkPresentModeKHR *m) {(void)d;(void)s;*n=1;if(m)*m=VK_PRESENT_MODE_FIFO_KHR;return VK_SUCCESS;}
-static VkResult create(VkDevice d,const VkSwapchainCreateInfoKHR *c,const VkAllocationCallbacks *a,VkSwapchainKHR *s) {(void)d;(void)c;(void)a;created++;*s=(VkSwapchainKHR)1;return VK_SUCCESS;}
+static VkResult create(VkDevice d,const VkSwapchainCreateInfoKHR *c,const VkAllocationCallbacks *a,VkSwapchainKHR *s) {
+ (void)d;(void)a;
+ int expected=scenario==5 && getenv("TOTK_PRESENT_PROBE")!=NULL;
+ assert(!!(c->imageUsage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)==expected);
+ created++;*s=(VkSwapchainKHR)1;return VK_SUCCESS;
+}
 static void destroy(VkDevice d,VkSwapchainKHR s,const VkAllocationCallbacks *a) {(void)d;(void)a;assert(s==(VkSwapchainKHR)1);destroyed++;}
 static VkResult get_images(VkDevice d,VkSwapchainKHR s,uint32_t *n,VkImage *i) {
  (void)d;(void)s;if(scenario==3)return VK_ERROR_DEVICE_LOST;
@@ -87,5 +96,9 @@ int main(void) {
 }
 ''')
             flags=shlex.split(subprocess.check_output(['pkg-config','--cflags','--libs','sdl3','vulkan'],text=True))
-            subprocess.run(['cc','-std=gnu17','-ffunction-sections','-fdata-sections','-I',str(ROOT/'src'),str(source),'-Wl,--gc-sections',*flags,'-pthread','-lm','-o',str(binary)],check=True)
-            subprocess.run([str(binary)],check=True)
+            subprocess.run(['cc','-std=gnu17','-ffunction-sections','-fdata-sections','-I',str(ROOT/'src'),
+                str(source),str(ROOT/'src/vk/probe_present.c'),'-Wl,--gc-sections',*flags,'-pthread','-lm',
+                '-o',str(binary)],check=True)
+            env={k:v for k,v in os.environ.items() if not k.startswith('TOTK_PRESENT_PROBE')}
+            subprocess.run([str(binary)],env=env,check=True)
+            subprocess.run([str(binary)],env={**env,'TOTK_PRESENT_PROBE':'4x3'},check=True)

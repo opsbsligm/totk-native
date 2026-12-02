@@ -7,6 +7,7 @@
 #include "vk.h"
 #include "fsr.h"
 #include "../host/control_bar.h"
+#include "probe_present.h"
 
 #include <SDL3/SDL.h>
 #include <math.h>
@@ -18,9 +19,11 @@
 
 #define LOG(...) (fprintf(stderr, "[totk-vk] " __VA_ARGS__), fputc('\n', stderr))
 #define FRAMES 2          // frames in flight
+_Static_assert(FRAMES <= ND_PROBE_SLOTS, "the pre-present probe needs a staging slot per present slot");
 #define MAX_IMAGES 8
 
 static SDL_Window *g_window;
+static int probe_copy_supported;
 static VkSwapchainKHR swapchain;
 static VkFormat format;
 static VkExtent2D extent;
@@ -56,6 +59,8 @@ static int create_present_objects(void) {
 }
 
 static void destroy_swapchain(void) {
+    nd_probe_reset();
+    probe_copy_supported = 0;
     nd_fsr_shutdown();
     nd_control_device_reset();
     for (uint32_t i=0;i<nimages;i++) {
@@ -102,9 +107,12 @@ static int create_swapchain(void) {
     for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) mode = VK_PRESENT_MODE_MAILBOX_KHR;
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
+    probe_copy_supported = nd_probe_enable(format, caps.supportedUsageFlags, extent);
     VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = vkc.surface,
         .minImageCount = count, .imageFormat = format, .imageColorSpace = pick.colorSpace, .imageExtent = extent,
-        .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageArrayLayers = 1,
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      (probe_copy_supported ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = mode, .clipped = VK_TRUE};
     if (!vk_check(vk.vkCreateSwapchainKHR(vkc.device, &ci, NULL, &swapchain), "vkCreateSwapchainKHR")) return 0;
@@ -149,6 +157,8 @@ typedef struct {
     int state;
     uint64_t seq;                // when it was written (newest pending wins)
     VkSemaphore timeline; uint64_t value; int crop[4];
+    uint64_t game_frame;         // the replayer's own present number, for the pre-present probe
+    int lum_sample;
 } out_t;
 static out_t g_out[OUTS];
 static uint64_t g_out_seq;       // under mu
@@ -224,10 +234,13 @@ fail:
     return -1;
 }
 
-void vkp_out_ready(int slot, VkSemaphore timeline, uint64_t value, const int crop[4]) {
+void vkp_out_ready(int slot, VkSemaphore timeline, uint64_t value, const int crop[4], uint64_t game_frame,
+                   int lum_sample) {
     pthread_mutex_lock(&mu);
     out_t *o = &g_out[slot];
     o->timeline = timeline; o->value = value; o->seq = ++g_out_seq; o->state = OUT_PENDING;
+    o->game_frame = game_frame;
+    o->lum_sample = lum_sample;
     if (crop) memcpy(o->crop, crop, sizeof o->crop); else memset(o->crop, 0, sizeof o->crop);
     for (int i = 0; i < OUTS; i++)   // older pending frames are never shown
         if (i != slot && g_out[i].state == OUT_PENDING && g_out[i].seq < o->seq) g_out[i].state = OUT_FREE;
@@ -239,11 +252,13 @@ void vkp_out_ready(int slot, VkSemaphore timeline, uint64_t value, const int cro
 // One window frame: the newest game frame (out, may be NULL: the cycling colour) fitted with its aspect ratio.
 static int present_one(uint64_t n, unsigned slot, out_t *out) {
     if (atomic_exchange(&resized, 0) || !swapchain) {
-        vk.vkWaitForFences(vkc.device, FRAMES, in_flight, VK_TRUE, UINT64_MAX);   // the present thread's own work only
+        if (!vk_check(vk.vkWaitForFences(vkc.device, FRAMES, in_flight, VK_TRUE, UINT64_MAX),
+                      "swapchain retirement")) return 0;
         destroy_swapchain();
         if (!create_swapchain()) return 0;
     }
-    vk.vkWaitForFences(vkc.device, 1, &in_flight[slot], VK_TRUE, UINT64_MAX);
+    if (!vk_check(vk.vkWaitForFences(vkc.device, 1, &in_flight[slot], VK_TRUE, UINT64_MAX),
+                  "present slot retirement")) return 0;
     uint32_t idx;
     VkResult r = vk.vkAcquireNextImageKHR(vkc.device, swapchain, UINT64_MAX, image_ready[slot], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { atomic_store(&resized, 1); return 0; }
@@ -259,25 +274,33 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
     VkClearColorValue c = out ? (VkClearColorValue){{0, 0, 0, 1}} : frame_colour(n);   // bars around the game picture
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vk.vkCmdClearColorImage(cb, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
+    int via_fsr = 0, probed = 0;
     if (out) {
         // source rectangle: the game's crop (NVN WindowCrop; 0 size = the whole texture)
         VkRect2D visible = vkp_visible_rect(out->w, out->h, out->crop);
         int sx = visible.offset.x, sy = visible.offset.y;
         int sw = (int)visible.extent.width, sh = (int)visible.extent.height;
         double scale = (double)extent.width / sw < (double)extent.height / sh ? (double)extent.width / sw : (double)extent.height / sh;
-        int dw = (int)(sw * scale + 0.5), dh = (int)(sh * scale + 0.5), dx = ((int)extent.width - dw) / 2, dy = ((int)extent.height - dh) / 2;
+        int dw = (int)(sw * scale + 0.5), dh = (int)(sh * scale + 0.5);
+        int dx = ((int)extent.width - dw) / 2, dy = ((int)extent.height - dh) / 2;
         barrier(cb, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{sx, sy, 0}, {sx + sw, sy + sh, 1}},
                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
         int crop[4]={sx,sy,sw,sh};
-        if(!nd_fsr_record(cb,out->img,out->sampled_view,out->w,out->h,crop,images[idx],dx,dy,(uint32_t)dw,(uint32_t)dh))
-        vk.vkCmdBlitImage(cb, out->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                          1, &b, VK_FILTER_LINEAR);
+        via_fsr = nd_fsr_record(cb,out->img,out->sampled_view,out->w,out->h,crop,images[idx],dx,dy,(uint32_t)dw,(uint32_t)dh);
+        if (!via_fsr)
+            vk.vkCmdBlitImage(cb, out->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images[idx],
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+        if (probe_copy_supported) {
+            VkRect2D shown = {{dx, dy}, {(uint32_t)dw, (uint32_t)dh}};
+            probed = nd_probe_record(cb, images[idx], slot, out->game_frame, out->lum_sample, visible, shown);
+        }
     }
-    barrier(cb, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    if (!probed)
+        barrier(cb, images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     nd_control_draw(cb,views[idx],format,extent.width,extent.height);
     barrier(cb, images[idx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -312,6 +335,7 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
         }
         out->value = 0;   // this submit waited for the producer, and the consumer has now retired too
     }
+    if (probed) nd_probe_finish(slot, via_fsr, r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) atomic_store(&resized, 1);
     else if (r != VK_SUCCESS) { vk_check(r, "vkQueuePresentKHR"); return 0; }
     atomic_fetch_add(&presented, 1);

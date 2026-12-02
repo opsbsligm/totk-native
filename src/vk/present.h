@@ -43,4 +43,6 @@ static inline VkRect2D vkp_copy_rect(uint32_t width, uint32_t height, const int 
 // copy of the game's frame into it (layout UNDEFINED -> TRANSFER_DST -> TRANSFER_SRC), then hand it over with the
 // timeline value after which the copy is done. -1 = none free (the frame is dropped).
 int vkp_out_acquire(uint32_t width, uint32_t height, VkImage *image);
-void vkp_out_ready(int slot, VkSemaphore timeline, uint64_t value, const int crop[4]);
+// Pass the game's present number and whether it is in the game-side sampling window.
+void vkp_out_ready(int slot, VkSemaphore timeline, uint64_t value, const int crop[4], uint64_t game_frame,
+                   int lum_sample);

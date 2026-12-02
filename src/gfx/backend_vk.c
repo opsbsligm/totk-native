@@ -2857,7 +2857,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     VkBuffer shot = shot_record(cb, n, out, im->width, im->height);
     uint64_t fence = mtl_sub_commit();
     if (shot) shot_write(fence, im->width, im->height);
-    vkp_out_ready(slot, g_timeline, fence, crop);
+    vkp_out_ready(slot, g_timeline, fence, crop, n, lum_sample);
     return n;
 }
 
