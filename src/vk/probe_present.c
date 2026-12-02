@@ -2,11 +2,28 @@
 #include "probe_stats.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#define LOG(...) (fprintf(stderr, "[totk-probe] " __VA_ARGS__), fputc('\n', stderr))
+#define PROBE_TAG "[totk-probe] "
+
+// The replay and input threads log to the same file. Write the complete record in one call so its columns stay usable.
+static void LOG(const char *format, ...) {
+    char line[768] = PROBE_TAG;
+    const size_t prefix = sizeof PROBE_TAG - 1;
+    const size_t capacity = sizeof line - prefix - 1;
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(line + prefix, capacity, format, args);
+    va_end(args);
+    if (length < 0) return;
+    size_t used = prefix + ((size_t)length < capacity ? (size_t)length : capacity - 1);
+    line[used++] = '\n';
+    (void)write(STDERR_FILENO, line, used);
+}
 
 enum { MAX_CELLS = 256, MAX_BYTES = 8 << 20, MAX_FRAMES = 3600, MAX_EVENTS = 8 };
 
