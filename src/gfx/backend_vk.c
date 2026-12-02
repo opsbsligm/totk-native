@@ -72,9 +72,10 @@ static VkResult tracked_queue_submit(uint32_t count, const VkSubmitInfo2 *submit
 
 // ---------------- memory pools ----------------
 // sh..defer_pass: the pool's copy in device memory (below, "copies of the pools in device memory")
+typedef struct pc_ordered_upload pc_ordered_upload;
 typedef struct { uintptr_t lo, hi, base; VkBuffer buf; VkDeviceMemory mem; const void *key; VkDeviceSize bytes;
                  VkBuffer sbuf; VkDeviceSize soff; uint32_t sh; uint8_t no_shadow, filled; uint64_t stamp, sync_sub, used_sub, defer_pass, wb_sub;
-                 uint8_t *cmap; uint32_t ch; uint8_t cfilled; uint64_t cstamp, pc_sub; void *host_ref; } pool_ent;
+                 uint8_t *cmap; uint32_t ch; uint8_t cfilled; uint64_t cstamp, pc_sub; void *host_ref; pc_ordered_upload *uploads; } pool_ent;
 static pool_ent *g_pools;
 static int g_npools, g_capools;
 static vkb_rw g_pool_mu = VKB_RW_INITIALIZER;   // recording threads look pools up for every draw (read); changes write
@@ -462,10 +463,17 @@ uint64_t vkb_pool_lock_count(void) { return atomic_load_explicit(&g_pool_locks, 
 // fence 0: in the submission being recorded. was: game memory's bytes [lo, hi) at its submission's sync (NULL: none
 // taken until sync; an unsafe snapshot budget fails explicitly).
 typedef struct { uint64_t lo, hi, fence; VkBuffer buf; uint8_t *was; } pc_range;
-enum { PC_SNAP_MAX = 16 << 20 };
+enum { PC_SNAP_MAX = 16 << 20, PC_ORDERED_BYTES = 256 };
+struct pc_ordered_upload {
+    pc_ordered_upload *next;
+    uint64_t address, last_use;
+    unsigned size;
+    int dirty;
+    uint8_t data[PC_ORDERED_BYTES], present[PC_ORDERED_BYTES];
+};
 static pc_range *g_pc_pend;   // g_pc_mu: GPU writes not yet in game memory
 static int g_npc_pend, g_cappc_pend;
-static uint64_t g_pc_snapshot_live;
+static uint64_t g_pc_snapshot_live, g_pc_upload_retired;
 static pthread_mutex_t g_pc_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_pc_in_bytes, g_pc_back_bytes, g_pc_kept, g_pc_snap_bytes, g_pc_ns;   // the per-frame log line (g_pc_mu)
 static void pc_pend_add(VkBuffer buf, uint64_t addr, uint64_t len) {
@@ -480,6 +488,77 @@ static void pc_pend_add(VkBuffer buf, uint64_t addr, uint64_t len) {
     g_pc_pend[g_npc_pend++] = (pc_range){addr, addr + len, 0, buf, NULL};
     pthread_mutex_unlock(&g_pc_mu);
 }
+static void pc_free_uploads(pc_ordered_upload *upload) {
+    while (upload) {
+        pc_ordered_upload *next = upload->next;
+        free(upload);
+        upload = next;
+    }
+}
+
+// A range belongs to the live pool that backs the descriptor, not to a reused guest address.
+static void pc_track_upload(uint64_t addr, VkDescriptorBufferInfo binding, uint64_t fence) {
+    const unsigned size = binding.range < PC_ORDERED_BYTES ? (unsigned)binding.range : PC_ORDERED_BYTES;
+    if (!addr || !size || !binding.buffer) return;
+    pool_lock();
+    pool_ent *p = (pool_ent *)pool_find((uintptr_t)addr, size);
+    if (p && p->cmap && p->buf == binding.buffer && addr - p->base == binding.offset) {
+        pthread_mutex_lock(&g_pc_mu);
+        pc_ordered_upload **link = &p->uploads;
+        while (*link && (*link)->address < addr) link = &(*link)->next;
+        pc_ordered_upload *upload = *link;
+        if (!upload || upload->address != addr) {
+            upload = calloc(1, sizeof *upload);
+            if (!upload) die("pool ordered upload tracking");
+            upload->address = addr;
+            upload->next = *link;
+            *link = upload;
+        }
+        if (size > upload->size) upload->size = size;
+        upload->last_use = fence;
+        pthread_mutex_unlock(&g_pc_mu);
+    }
+    pool_unlock();
+}
+
+void vkb_pool_track_ordered_upload(uint64_t addr, VkDescriptorBufferInfo binding) {
+    if (!vkb_pool_copies()) return;
+    const char *disabled = getenv("TOTK_VK_NO_ORDERED_EXPOSURE_UPLOAD");
+    if (!disabled || strcmp(disabled, "1")) pc_track_upload(addr, binding, g_fence + 1);
+}
+
+// Keep ranges while a submission can still access them. Overlapping bindings only stage each byte once.
+static void pc_expire_uploads(pool_ent *p) {
+    for (pc_ordered_upload **link = &p->uploads; *link;) {
+        pc_ordered_upload *upload = *link;
+        if (upload->last_use <= g_pc_upload_retired) {
+            *link = upload->next;
+            free(upload);
+        } else link = &upload->next;
+    }
+}
+
+// Host writes to these bytes must be in queue order relative to older GPU reads and writes to the pool copy.
+static inline void pc_store(const pool_ent *p, uint64_t addr, const uint8_t *src, uint64_t bytes) {
+    if (!p->uploads) {
+        memcpy(p->cmap + (addr - p->base), src, bytes);
+        return;
+    }
+    const uint64_t origin = addr, end = addr + bytes;
+    for (pc_ordered_upload *upload = p->uploads; upload && upload->address < end && addr < end;
+         upload = upload->next) {
+        const uint64_t edge = upload->address + upload->size;
+        if (addr >= edge) continue;
+        const uint64_t lo = addr > upload->address ? addr : upload->address;
+        const uint64_t hi = end < edge ? end : edge;
+        if (addr < lo) memcpy(p->cmap + (addr - p->base), src + (addr - origin), lo - addr);
+        memcpy(upload->data + (lo - upload->address), src + (lo - origin), hi - lo);
+        memset(upload->present + (lo - upload->address), 1, hi - lo);
+        upload->dirty = 1;
+        addr = hi;
+    }
+    if (addr < end) memcpy(p->cmap + (addr - p->base), src + (addr - origin), end - addr);
+}
 // g_pc_mu held: game memory [a, b) into p's copy. Inside an earlier submission's GPU write not back yet (from index i
 // on) only the bytes the CPU changed since that write's snapshot; with no snapshot, or in a whole copy, none.
 static void pc_put(const pool_ent *p, uint64_t a, uint64_t b, int i, int whole) {
@@ -490,10 +569,14 @@ static void pc_put(const pool_ent *p, uint64_t a, uint64_t b, int i, int whole) 
         if (lo > a) pc_put(p, a, lo, i + 1, whole);
         if (!whole && r->was) {
             const uint8_t *g = (const uint8_t *)(uintptr_t)lo, *w = r->was + (lo - r->lo);
-            uint8_t *c = p->cmap + (lo - p->base);
             for (uint64_t n = hi - lo, k = 0; k < n;) {
                 uint64_t m = n - k < 64 ? n - k : 64;
-                if (memcmp(g + k, w + k, m)) for (uint64_t x = k; x < k + m; x++) if (g[x] != w[x]) c[x] = g[x];
+                if (memcmp(g + k, w + k, m)) {
+                    for (uint64_t x = k; x < k + m; x++) {
+                        const uint8_t byte = g[x];
+                        if (byte != w[x]) pc_store(p, lo + x, &byte, 1);
+                    }
+                }
                 k += m;
             }
             g_pc_in_bytes += hi - lo;
@@ -501,7 +584,7 @@ static void pc_put(const pool_ent *p, uint64_t a, uint64_t b, int i, int whole) 
         if (hi < b) pc_put(p, hi, b, i + 1, whole);
         return;
     }
-    memcpy(p->cmap + (a - p->base), (const void *)(uintptr_t)a, b - a);
+    pc_store(p, a, (const uint8_t *)(uintptr_t)a, b - a);
     g_pc_in_bytes += b - a;
 }
 static uint64_t g_pc_copy_ns;   // of g_pc_ns: copying (the rest is the write watch's scan; the log line, g_pc_mu)
@@ -513,6 +596,7 @@ static void pc_run(void *ctx, size_t off, size_t n) {   // nvn_dirty_runs: off f
 }
 // Before submission `fence` is submitted (g_pool_mu read, g_pc_mu held): the pools it used brought up to date.
 static void pc_sync_pool(pool_ent *p) {
+    pc_expire_uploads(p);
     if (!p->cfilled) {   // the first use: all of it (writes up to now are in it)
         nvn_dirty_scan_who(NVN_SCAN_WHO_PC_SYNC);
         nvn_dirty_since((const void *)p->lo, p->hi - p->lo, UINT64_MAX);
@@ -626,6 +710,7 @@ static void pc_writeback(uint64_t fence) {
         if (r.was) g_pc_snapshot_live -= r.hi - r.lo;
         free(r.was);
     }
+    g_pc_upload_retired = fence;
     pthread_mutex_unlock(&g_pc_mu);
     pool_unlock();
 }
@@ -767,6 +852,7 @@ void mtl_pool_del_release(const void *mem, void (*release)(void *), void *arg) {
     if (e.sh) vkb_shadow_free(e.sh);
     if (e.ch) vkb_poolmem_free(e.ch);
     if (e.buf) wb_forget(e.buf);
+    pc_free_uploads(e.uploads);
     vkb_rw_write_end(&g_pool_mu);
     pool_hold_restore(hold);
     if (!e.buf) { if (release) release(arg); return; }
@@ -2986,6 +3072,64 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
 enum { MT_MAXCH = 96 };
 static VkCommandBuffer g_mt_list[2 * MT_MAXCH + 2];
 static int g_mt_nlist;
+static VkCommandBuffer wp_get(int slot, int w);
+
+static void pc_emit_upload(VkCommandBuffer cb, const pool_ent *p, const pc_ordered_upload *upload,
+                           VkBufferCopy *ranges, uint32_t count) {
+    VkBuffer staging;
+    VkDeviceSize offset;
+    void *mapped = vkb_ring_alloc(upload->size, 4, &staging, &offset);
+    memcpy(mapped, upload->data, upload->size);
+    for (uint32_t i = 0; i < count; i++) ranges[i].srcOffset += offset;
+    VkBufferMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = p->buf, .offset = upload->address - p->base, .size = upload->size};
+    const VkDependencyInfo deps = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &barrier};
+    vk.vkCmdPipelineBarrier2(cb, &deps);
+    vk.vkCmdCopyBuffer(cb, staging, p->buf, count, ranges);
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    vk.vkCmdPipelineBarrier2(cb, &deps);
+}
+
+// The pool table stays locked from pc_sync through recording so the backing buffer cannot change.
+static VkCommandBuffer pc_record_ordered_uploads(uint64_t fence) {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    for (int k = 0; k < g_npools; k++) {
+        const pool_ent *p = &g_pools[k];
+        if (p->pc_sub != fence) continue;
+        for (pc_ordered_upload *upload = p->uploads; upload; upload = upload->next) {
+            if (!upload->dirty) continue;
+            VkBufferCopy ranges[PC_ORDERED_BYTES / 2];
+            uint32_t count = 0;
+            for (uint32_t i = 0; i < upload->size;) {
+                if (!upload->present[i]) { i++; continue; }
+                const uint32_t start = i++;
+                while (i < upload->size && upload->present[i]) i++;
+                ranges[count++] = (VkBufferCopy){start, upload->address - p->base + start, i - start};
+            }
+            if (!cb) cb = wp_get(g_cur, VKB_MAXREC);
+            pc_emit_upload(cb, p, upload, ranges, count);
+            memset(upload->present, 0, upload->size);
+            upload->dirty = 0;
+        }
+    }
+    if (cb) {
+        if (!vk_check(vk.vkEndCommandBuffer(cb), "end ordered pool upload"))
+            die("pool upload command buffer failed");
+        static int reported;
+        if (!reported) {
+            VLOG("ordered exposure buffer uploads active");
+            reported = 1;
+        }
+    }
+    return cb;
+}
+
 uint64_t mtl_sub_commit(void) {
     uint64_t fence = ++g_fence;
     post_op *ops = NULL;
@@ -3008,8 +3152,18 @@ uint64_t mtl_sub_commit(void) {
     s->fence = fence;
     vk.vkEndCommandBuffer(s->cb);
     if (g_mt_nlist) vk.vkEndCommandBuffer(last);
-    VkCommandBufferSubmitInfo cbi[2 * MT_MAXCH + 3];
+    VkCommandBufferSubmitInfo cbi[2 * MT_MAXCH + 4];
+    uint64_t ts0 = runtime_now_ns();
+    VkCommandBuffer upload_cb = VK_NULL_HANDLE;
+    if (vkb_pool_copies()) {
+        pool_lock();
+        pc_sync(fence);
+        upload_cb = pc_record_ordered_uploads(fence);
+        pool_unlock();
+    }
     int ncbi = 0;
+    if (upload_cb)
+        cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = upload_cb};
     cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->cb};
     for (int i = 0; i < g_mt_nlist; i++)
         cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = g_mt_list[i]};
@@ -3017,8 +3171,6 @@ uint64_t mtl_sub_commit(void) {
                                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = (uint32_t)ncbi, .pCommandBufferInfos = cbi,
                         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig};
-    uint64_t ts0 = runtime_now_ns();
-    pc_sync(fence);
     VkResult r = tracked_queue_submit(1, &si);
     vkb_step_add(PK_SUBMIT, ts0);
     if (r != VK_SUCCESS) { vk_check(r, "vkQueueSubmit2"); die("GPU submission failed"); }

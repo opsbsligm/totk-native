@@ -28,16 +28,18 @@ class PoolCopies(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t VkBuffer;
+typedef struct {VkBuffer buffer;uint64_t offset,range;} VkDescriptorBufferInfo;
+typedef struct pc_ordered_upload pc_ordered_upload;
 typedef int vkb_rw;
 #define LK_POOLS 0
 #define GUEST_LO 0ull
 #define GUEST_HI UINT64_MAX
-typedef struct { uintptr_t lo,hi,base;VkBuffer buf;uint8_t *cmap;uint8_t cfilled;uint64_t cstamp,pc_sub,used_sub; } pool_ent;
+typedef struct { uintptr_t lo,hi,base;VkBuffer buf;uint8_t *cmap;uint8_t cfilled;uint64_t cstamp,pc_sub,used_sub;pc_ordered_upload *uploads; } pool_ent;
 static pool_ent g_pools[1];
 static int g_npools=1,dirty,untracked,gpu_begin,gpu_end,allocation_fails,mark_fails;
 static uint8_t *late_cpu_target,*late_end_target;
 static vkb_rw g_pool_mu;
-static uint64_t clock_ns,stamp=1;
+static uint64_t clock_ns,stamp=1,g_fence;
 static int vkb_pool_copies(void) {return 1;}
 static void vkb_rw_read(vkb_rw *p,int kind) {(void)p;(void)kind;}
 static void vkb_rw_read_end(vkb_rw *p) {(void)p;}
@@ -93,6 +95,52 @@ int main(int argc,char **argv) {
     g_pools[0]=(pool_ent){.lo=lo,.hi=lo+8192,.base=lo,.buf=7,.cmap=copy};
     sync_used(1);assert(!memcmp(game,copy,8192));
     if(argc>1) {
+        if(!strcmp(argv[1],"ordered-gpu-input")) {
+            // Only CPU changes inside the pending GPU range should enter the transfer. The
+            // surrounding dirty bytes still go through the normal path.
+            pc_pend_add(7,lo+256,16);sync_used(2);
+            memset(copy+256,30,16);game[258]=90;game[600]=40;dirty=1;
+            pc_track_upload(lo+256,(VkDescriptorBufferInfo){7,256,256},3);
+            g_pools[0].used_sub=3;pc_sync(3);
+            pc_ordered_upload *upload=g_pools[0].uploads;
+            assert(upload && upload->size==256 && copy[258]==30 && copy[600]==40);
+            assert(upload->present[2] && upload->data[2]==90 && !upload->present[1]);
+            for(unsigned i=0;i<upload->size;i++) if(upload->present[i]) copy[256+i]=upload->data[i];
+            assert(copy[257]==30 && copy[258]==90 && copy[259]==30);
+            pc_writeback(2);
+            pc_free_uploads(g_pools[0].uploads);
+            free(g_pc_pend);free(copy);free(game);return 0;
+        }
+        if(!strcmp(argv[1],"ordered-rebinding")) {
+            const uint8_t value[5]={61,62,63,64,65};
+            // A descriptor of a different pool or offset must never route CPU bytes.
+            pc_track_upload(lo+256,(VkDescriptorBufferInfo){8,256,256},2);
+            pc_track_upload(lo+256,(VkDescriptorBufferInfo){7,128,256},2);
+            assert(!g_pools[0].uploads);
+            pc_track_upload(lo+256,(VkDescriptorBufferInfo){7,256,256},2);
+            pc_track_upload(lo+256,(VkDescriptorBufferInfo){7,256,128},2);
+            pc_track_upload(lo+508,(VkDescriptorBufferInfo){7,508,240},3);
+            pc_track_upload(lo+900,(VkDescriptorBufferInfo){7,900,228},3);
+            pc_ordered_upload *first=g_pools[0].uploads, *second=first->next, *third=second->next;
+            assert(first->size==256 && second->size==240 && third->size==228 && !third->next);
+            pc_store(&g_pools[0],lo+510,value,sizeof value);
+            assert(first->present[254] && first->data[254]==61 && first->data[255]==62);
+            assert(!second->present[2] && !second->present[3] &&
+                   second->present[4] && second->data[4]==63 && second->data[6]==65);
+            assert(copy[510]==10 && copy[514]==10);
+            pc_writeback(2);
+            pc_sync_pool(&g_pools[0]);
+            assert(g_pools[0].uploads==second && second->next==third);
+            pc_free_uploads(g_pools[0].uploads);
+            g_pools[0].uploads=NULL;
+            g_pools[0].buf=11;
+            pc_track_upload(lo+508,(VkDescriptorBufferInfo){7,508,240},4);
+            assert(!g_pools[0].uploads);
+            pc_track_upload(lo+508,(VkDescriptorBufferInfo){11,508,240},4);
+            assert(g_pools[0].uploads && g_pools[0].uploads->last_use==4);
+            assert(!g_pools[0].uploads->dirty && !g_pools[0].uploads->present[4]);
+            pc_free_uploads(g_pools[0].uploads);free(copy);free(game);return 0;
+        }
         if(!strncmp(argv[1],"copy-race",9) || !strcmp(argv[1],"dirty-race")) {
             int unaligned=strstr(argv[1],"unaligned") || strstr(argv[1],"tail");
             size_t off=unaligned?1:0,bytes=unaligned?4094:4096;
@@ -173,6 +221,12 @@ int main(int argc,char **argv) {
 
     def test_cpu_write_during_gpu_dirty_clear_reaches_next_submission(self):
         subprocess.run([str(self.binary), 'dirty-race'], check=True, timeout=8)
+
+    def test_ordered_upload_preserves_cpu_dirty_byte_selection(self):
+        subprocess.run([str(self.binary), 'ordered-gpu-input'], check=True, timeout=8)
+
+    def test_ordered_upload_tracks_overlapping_bindings_and_pool_reuse(self):
+        subprocess.run([str(self.binary), 'ordered-rebinding'], check=True, timeout=8)
 
     def test_unsafe_conditions_fail_explicitly(self):
         for case in ['watch-lost', 'pending-limit', 'snapshot-limit', 'snapshot-memory',

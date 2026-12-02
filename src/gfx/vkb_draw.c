@@ -1076,6 +1076,11 @@ static void write_stage(writes_t *W, VkDescriptorSet set, const vkb_shader *sh, 
         uint64_t addr, size;
         sbuf_range(sh, stage, i, &addr, &size);
         VkDescriptorBufferInfo bi = guest_range(addr, size, sa, 0);
+        // Exposure and its consumers share this pool with CPU-updated parameters. Select its actual binding.
+        if (stage == 5 && sh->nsbuf == 1 && sh->sbuf[0].slot == 0 && sh->key &&
+            !strcmp(sh->key, "5b134642b7c789b233e5ac6ea7d51e752f4c7269ea63c279dbc7f78b6627665c") &&
+            bi.buffer != g_zero && bi.range >= 57 * sizeof(uint32_t))
+            vkb_pool_track_ordered_upload(addr, bi);
         if (sh->sbuf[i].slot == 0xFF) vkb_audit(A_SSBO_UNKNOWN_SOURCE, sh->key);
         else if (bi.buffer == g_zero) vkb_audit(A_SSBO_MISSING, sh->key);
         if (bi.buffer == g_zero && addr) {
