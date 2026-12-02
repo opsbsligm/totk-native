@@ -784,7 +784,6 @@ void vkb_mirrors_submit(VkCommandBuffer cb) {
 
 // A buffer range for a guest address: the imported pool (offset aligned as the descriptor type needs) or a copy now.
 static VkDescriptorBufferInfo guest_range(uint64_t addr, uint64_t size, VkDeviceSize align, int copy_ok) {
-    if (size > 65536 && align == vkc.props.limits.minUniformBufferOffsetAlignment) size = 65536;
     VkBuffer buf;
     VkDeviceSize off;
     if (addr && size && vkb_ucap_range(addr, size, &buf, &off) && !(off % align))   // contents as of the submit call (stores dropped it)
@@ -1062,7 +1061,8 @@ static void write_stage(writes_t *W, VkDescriptorSet set, const vkb_shader *sh, 
         } else if (slot == 0 || slot == 2) info = driver_bank(slot, stage);
         else {
             const p_bind_buf *u = &S.ubo[stage][slot - 3];
-            info = guest_range(u->addr, u->size, ua, 1);
+            // Only uniform descriptors have the 64 KiB cap; device alignments can be equal.
+            info = guest_range(u->addr, u->size > 65536 ? 65536 : u->size, ua, 1);
             if (info.buffer == g_zero && u->addr) {
                 vkb_audit(A_UBO_MISSING, sh->key);
                 static int said;
