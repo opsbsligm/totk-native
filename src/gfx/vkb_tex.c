@@ -2148,7 +2148,7 @@ void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
     double lowm = low / (n * 1.5);
     if (dir && *dir) {
         _mkdir(dir);
-        char prefix[32];
+        char prefix[32], dump_dir[512] = "";   // TOTK_LUMLOG_JUMP_DUMP: asked for here, done below (see below the save)
         size_t bytes = (size_t)im->width * im->height * bpp;
         int save = !jump;
         if (jump && prev_low >= 0 && (lowm - prev_low > atof(jump) || prev_low - lowm > atof(jump))) {
@@ -2166,12 +2166,8 @@ void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
                 VLOG("[lum] snapshot set for present %lld", g_snap_at_jump);
             }
             static int dumps;   // TOTK_LUMLOG_JUMP_DUMP=1: the first jumps also dump every render target of the frame
-            if (getenv("TOTK_LUMLOG_JUMP_DUMP") && dumps++ < 6) {
-                char d2[512];
-                snprintf(d2, sizeof d2, "%s/jump%llu", dir, (unsigned long long)present);
-                _mkdir(d2);
-                vkb_tex_dump(d2);
-            }
+            if (getenv("TOTK_LUMLOG_JUMP_DUMP") && dumps++ < 6)
+                snprintf(dump_dir, sizeof dump_dir, "%s/jump%llu", dir, (unsigned long long)present);
         } else if (save_left > 0) { save = 1; save_left--; }
         static long every = -1;   // TOTK_LUMLOG_EVERY=<n>: also every n-th frame (where the scripted run went)
         if (every < 0) every = getenv("TOTK_LUMLOG_EVERY") ? atol(getenv("TOTK_LUMLOG_EVERY")) : 0;
@@ -2182,6 +2178,11 @@ void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
             if (prev_px) memcpy(prev_px, px, bytes);
             prev_present = present;
         }
+        // Every render target of the jump frame goes to disk here, not at the jump above: vkb_tex_dump begins a new
+        // submission, and a submission reuses its upload memory from its start, so px - this frame's own readback -
+        // is only safe once saved and copied to prev_px. Dumping at the jump saved the probe's own copies as the
+        // picture (2026-12-03: the "jump frame" came back striped, and read as a dimmed mountain that never was).
+        if (*dump_dir) { _mkdir(dump_dir); vkb_tex_dump(dump_dir); }
     }
     prev_low = lowm;
 }
