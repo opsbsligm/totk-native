@@ -617,10 +617,9 @@ static void pc_sync_pool(pool_ent *p) {
     if (r < 0 && p->lo >= GUEST_LO && p->hi <= GUEST_HI)
         die("pool copies: write watch became unavailable; restart without TOTK_POOL_COPY");
 }
-static void pc_sync(uint64_t fence) {
-    if (!vkb_pool_copies()) return;
+// The caller holds the pool table through both sync and upload recording.
+static void pc_sync_locked(uint64_t fence) {
     uint64_t t0 = runtime_now_ns();
-    pool_lock();
     pthread_mutex_lock(&g_pc_mu);
     // once a submission: with partial submission (vkb_mt_submit) at the first part that uses the pool, as the GPU may be
     // reading the copy for the parts already submitted
@@ -645,7 +644,6 @@ static void pc_sync(uint64_t fence) {
     g_pc_copy_ns += runtime_now_ns() - ts;
     g_pc_ns += runtime_now_ns() - t0;
     pthread_mutex_unlock(&g_pc_mu);
-    pool_unlock();
 }
 // g_pc_mu held: write r of a completed submission, from p's copy into game memory. With a snapshot, a byte the CPU
 // changed since it stays. Compare/exchange closes the race between comparing and writing. After the GPU watch
@@ -3096,7 +3094,7 @@ static void pc_emit_upload(VkCommandBuffer cb, const pool_ent *p, const pc_order
     vk.vkCmdPipelineBarrier2(cb, &deps);
 }
 
-// The pool table stays locked from pc_sync through recording so the backing buffer cannot change.
+// The pool table stays locked from pc_sync_locked through recording so the backing buffer cannot change.
 static VkCommandBuffer pc_record_ordered_uploads(uint64_t fence) {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     for (int k = 0; k < g_npools; k++) {
@@ -3157,7 +3155,7 @@ uint64_t mtl_sub_commit(void) {
     VkCommandBuffer upload_cb = VK_NULL_HANDLE;
     if (vkb_pool_copies()) {
         pool_lock();
-        pc_sync(fence);
+        pc_sync_locked(fence);
         upload_cb = pc_record_ordered_uploads(fence);
         pool_unlock();
     }

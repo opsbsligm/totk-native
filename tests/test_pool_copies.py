@@ -87,7 +87,12 @@ static void *snapshot_malloc(size_t n) {return allocation_fails?NULL:malloc(n);}
 static const pool_ent *pool_find(uintptr_t addr,uint64_t n) {
     pool_ent *p=&g_pools[0];return addr>=p->lo && addr<=p->hi && n<=p->hi-addr?p:NULL;
 }
-static void sync_used(uint64_t fence) {g_pools[0].used_sub=fence;pc_sync(fence);}
+static void sync_used(uint64_t fence) {
+    g_pools[0].used_sub=fence;
+    pool_lock();
+    pc_sync_locked(fence);
+    pool_unlock();
+}
 int main(int argc,char **argv) {
     uint8_t *game=aligned_alloc(4096,8192),*copy=aligned_alloc(4096,8192);assert(game && copy);
     memset(game,10,8192);memset(copy,0,8192);
@@ -101,7 +106,7 @@ int main(int argc,char **argv) {
             pc_pend_add(7,lo+256,16);sync_used(2);
             memset(copy+256,30,16);game[258]=90;game[600]=40;dirty=1;
             pc_track_upload(lo+256,(VkDescriptorBufferInfo){7,256,256},3);
-            g_pools[0].used_sub=3;pc_sync(3);
+            sync_used(3);
             pc_ordered_upload *upload=g_pools[0].uploads;
             assert(upload && upload->size==256 && copy[258]==30 && copy[600]==40);
             assert(upload->present[2] && upload->data[2]==90 && !upload->present[1]);
