@@ -1660,6 +1660,60 @@ static uint8_t *dump_copy(VkCommandBuffer cb, vkb_image *im, uint32_t layer, uin
     vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, 1, &r);
     return px;
 }
+// One texel of a read-back image as the BMP sees it: B G R A, float formats Reinhard-mapped (see tone above).
+// Kept apart from the file writer so the same numbers can be summarised without ever writing the image.
+static void dump_tone(const vkb_image *im, const uint8_t *s, uint8_t *o) {
+    switch (im->format) {
+    case VK_FORMAT_R16G16B16A16_SFLOAT: {
+        uint16_t c[4]; memcpy(c, s, 8);
+        o[2] = tone(half_to_float(c[0])); o[1] = tone(half_to_float(c[1])); o[0] = tone(half_to_float(c[2])); o[3] = 255;
+        break;
+    }
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: {
+        uint32_t v; memcpy(&v, s, 4);
+        o[2] = tone(uf(v & 0x7FF, 6)); o[1] = tone(uf((v >> 11) & 0x7FF, 6)); o[0] = tone(uf(v >> 22, 5)); o[3] = 255;
+        break;
+    }
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: o[0] = s[0]; o[1] = s[1]; o[2] = s[2]; o[3] = 255; break;
+    case VK_FORMAT_R16G16_UNORM: o[2] = s[1]; o[1] = s[3]; o[0] = 0; o[3] = 255; break;   // the high bytes: R red, G green
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        { float v; memcpy(&v, s, 4); o[0] = o[1] = o[2] = tone(v < 0 ? -v : v); o[3] = 255; break; }
+    case VK_FORMAT_R16_SFLOAT: { uint16_t v; memcpy(&v, s, 2); float fv = half_to_float(v); o[0] = o[1] = o[2] = tone(fv < 0 ? -fv : fv); o[3] = 255; break; }
+    default: o[0] = s[2]; o[1] = s[1]; o[2] = s[0]; o[3] = 255; break;
+    }
+}
+
+// Mean Rec.709 luma of an image as dump_tone renders it, plus the share of near-black texels. The pair tells a target
+// that genuinely darkened apart from one that only lost its contents to black.
+typedef struct { double mean, black; } dump_lum;
+static dump_lum dump_mean(const vkb_image *im, const uint8_t *px, uint32_t bpp, uint32_t pixels) {
+    unsigned long long sum = 0, dark = 0;
+    uint32_t step = pixels > (1u << 18) ? 2 : 1, n = 0;   // the large targets subsampled: no BMP is written for these
+    for (uint32_t t = 0; t < pixels; t += step) {
+        uint8_t o[4];
+        dump_tone(im, px + (size_t)t * bpp, o);
+        unsigned l = (77u * o[2] + 150u * o[1] + 29u * o[0]) >> 8;   // the BMP's own B G R A
+        sum += l;
+        dark += l < 8;
+        n++;
+    }
+    if (!n) return (dump_lum){0, 0};
+    return (dump_lum){(double)sum / n / 255.0, (double)dark / n};
+}
+
+// The present the last dump belongs to (so its [dump-lum] lines can be grouped), and how much of a frame may be read
+// back: copying every target of every frame costs the frame being measured, so the window is bounded by texels.
+static uint64_t g_dump_present;
+static long long dump_texel_budget(void) {
+    static long long limit = -1;
+    if (limit < 0) {
+        const char *e = getenv("TOTK_DUMP_BUDGET");
+        limit = e ? atoll(e) : 64 << 20;   // 64 MiB at 4 bytes a texel: four 1280x720 targets plus the small ones
+        if (!(limit > 0)) limit = 1 << 20;
+    }
+    return limit;
+}
+
 // <dir>/<prefix><serial>_<format>_<w>x<h>.bmp (float formats Reinhard-mapped) and value statistics in the log.
 static void dump_save(const char *dir, const char *prefix, const vkb_image *im, const uint8_t *px, uint32_t bpp) {
     enum { BMP_HEADER_SIZE = 54 };
@@ -1671,28 +1725,8 @@ static void dump_save(const char *dir, const char *prefix, const vkb_image *im, 
     uint32_t size = pixels * 4;
     uint8_t *out = malloc(size);
     if (!out) return;
-    for (uint32_t p = 0; p < pixels; p++) {
-        const uint8_t *s = px + (size_t)p * bpp;
-        uint8_t *o = out + (size_t)p * 4;   // BMP: B G R A
-        switch (im->format) {
-        case VK_FORMAT_R16G16B16A16_SFLOAT: {
-            uint16_t c[4]; memcpy(c, s, 8);
-            o[2] = tone(half_to_float(c[0])); o[1] = tone(half_to_float(c[1])); o[0] = tone(half_to_float(c[2])); o[3] = 255;
-            break;
-        }
-        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: {
-            uint32_t v; memcpy(&v, s, 4);
-            o[2] = tone(uf(v & 0x7FF, 6)); o[1] = tone(uf((v >> 11) & 0x7FF, 6)); o[0] = tone(uf(v >> 22, 5)); o[3] = 255;
-            break;
-        }
-        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: o[0] = s[0]; o[1] = s[1]; o[2] = s[2]; o[3] = 255; break;
-        case VK_FORMAT_R16G16_UNORM: o[2] = s[1]; o[1] = s[3]; o[0] = 0; o[3] = 255; break;   // the high bytes: R red, G green
-        case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
-            { float v; memcpy(&v, s, 4); o[0] = o[1] = o[2] = tone(v < 0 ? -v : v); o[3] = 255; break; }
-        case VK_FORMAT_R16_SFLOAT: { uint16_t v; memcpy(&v, s, 2); float fv = half_to_float(v); o[0] = o[1] = o[2] = tone(fv < 0 ? -fv : fv); o[3] = 255; break; }
-        default: o[0] = s[2]; o[1] = s[1]; o[2] = s[0]; o[3] = 255; break;
-        }
-    }
+    for (uint32_t p = 0; p < pixels; p++)
+        dump_tone(im, px + (size_t)p * bpp, out + (size_t)p * 4);   // BMP: B G R A
     if (im->format == VK_FORMAT_R16_SFLOAT) {   // a table (light falloff): its corners and middle row
         const uint16_t *h16 = (const uint16_t *)px;
         char row[512] = "";
@@ -2148,10 +2182,18 @@ void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
     double lowm = low / (n * 1.5);
     if (dir && *dir) {
         _mkdir(dir);
-        char prefix[32];
+        char prefix[32], dump_dir[512] = "";   // TOTK_LUMLOG_JUMP_DUMP: asked for here, done below (see below the save)
+        static int series_len = -1, series_left;   // TOTK_LUMLOG_JUMP_SERIES=<frames>
+        if (series_len < 0) {
+            const char *e = getenv("TOTK_LUMLOG_JUMP_SERIES");
+            long long frames = e ? atoll(e) : 0;
+            series_len = frames > 0 ? (int)(frames < 30 ? frames : 30) : 0;   // one event's worth, not a whole game
+        }
         size_t bytes = (size_t)im->width * im->height * bpp;
         int save = !jump;
-        if (jump && prev_low >= 0 && (lowm - prev_low > atof(jump) || prev_low - lowm > atof(jump))) {
+        // `jump` is the threshold setting; this is the frame that actually moved past it
+        int jumped = jump && prev_low >= 0 && (lowm - prev_low > atof(jump) || prev_low - lowm > atof(jump));
+        if (jumped) {
             save = 1; save_left = 2;
             static int jumps;
             if (prev_px && jumps++ < 8) { snprintf(prefix, sizeof prefix, "f%llu_before_", (unsigned long long)prev_present); dump_save(dir, prefix, im, prev_px, bpp); }
@@ -2166,22 +2208,33 @@ void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
                 VLOG("[lum] snapshot set for present %lld", g_snap_at_jump);
             }
             static int dumps;   // TOTK_LUMLOG_JUMP_DUMP=1: the first jumps also dump every render target of the frame
-            if (getenv("TOTK_LUMLOG_JUMP_DUMP") && dumps++ < 6) {
-                char d2[512];
-                snprintf(d2, sizeof d2, "%s/jump%llu", dir, (unsigned long long)present);
-                _mkdir(d2);
-                vkb_tex_dump(d2);
-            }
+            if (getenv("TOTK_LUMLOG_JUMP_DUMP") && dumps++ < 6)
+                snprintf(dump_dir, sizeof dump_dir, "%s/jump%llu", dir, (unsigned long long)present);
         } else if (save_left > 0) { save = 1; save_left--; }
+        // TOTK_LUMLOG_JUMP_SERIES=<n>: once a jump is seen, keep reading every target's luminance for the n frames that
+        // follow. The picture of one frame says it looked wrong; the series says how long it lasted and which output
+        // moved first. Opened and counted down in this one place, so a window cannot restart or never close.
+        if (series_left > 0) series_left--;
+        else if (series_len && jumped) {
+            series_left = series_len;
+            VLOG("[lum-series] window open at present %llu: %d frames", (unsigned long long)present, series_left);
+        }
         static long every = -1;   // TOTK_LUMLOG_EVERY=<n>: also every n-th frame (where the scripted run went)
         if (every < 0) every = getenv("TOTK_LUMLOG_EVERY") ? atol(getenv("TOTK_LUMLOG_EVERY")) : 0;
         if (every > 0 && present % (uint64_t)every == 0) save = 1;
         if (save) { snprintf(prefix, sizeof prefix, "f%llu_", (unsigned long long)present); dump_save(dir, prefix, im, px, bpp); }
-        if (jump) {   // the frame, kept for "before" (the ring memory is reused)
+        if (jump) {   // every frame is kept as the next one's "before", not only a frame that moved (the ring is reused)
             if (!prev_px) prev_px = malloc(bytes);
             if (prev_px) memcpy(prev_px, px, bytes);
             prev_present = present;
         }
+        // Every render target of the jump frame goes to disk here, not at the jump above: vkb_tex_dump begins a new
+        // submission, and a submission reuses its upload memory from its start, so px - this frame's own readback -
+        // is only safe once saved and copied to prev_px. Dumping at the jump saved the probe's own copies as the
+        // picture (2026-12-03: the "jump frame" came back striped, and read as a dimmed mountain that never was).
+        g_dump_present = present;   // tags this frame's [dump-lum] lines
+        if (*dump_dir) { _mkdir(dump_dir); vkb_tex_dump(dump_dir); }   // images: the jump frame itself
+        else if (series_left > 0) vkb_tex_dump(NULL);   // the frames after it: luminance only, no images
     }
     prev_low = lowm;
 }
@@ -2802,10 +2855,11 @@ void vkb_tex_lumbox_finish(int slot) {
     sample->count = 0;
 }
 
-void vkb_tex_dump(const char *dir) {
+void vkb_tex_dump(const char *dir) {   // NULL dir: the luminance lines only, no images
     typedef struct { vkb_image *im; uint8_t *px; uint32_t bpp; } job;
     job jobs[512];
-    int n = 0;
+    int n = 0, skipped = 0;
+    long long budget = dump_texel_budget();   // TOTK_DUMP_BUDGET=<texels>
     mtl_sub_begin();
     VkCommandBuffer cb = vkb_cmd();
     vkb_lock(&g_mu, LK_IMAGES);
@@ -2814,13 +2868,27 @@ void vkb_tex_dump(const char *dir) {
         if (!e->refs || (!e->im.gpu_written && !(e->im.upload_stamp && getenv("TOTK_DUMP_ALL")))) continue;
         uint32_t bpp;
         uint8_t *px = dump_copy(cb, &e->im, 0, &bpp);
-        if (px) jobs[n++] = (job){&e->im, px, bpp};
+        if (!px) continue;
+        jobs[n++] = (job){&e->im, px, bpp};
+        budget -= (long long)e->im.width * e->im.height;
+        if (budget <= 0) { skipped = 1; break; }   // reported below, so a short window is not read as a clean frame
     }
     pthread_mutex_unlock(&g_mu);
     mtl_wait(mtl_sub_commit(), UINT64_MAX);
-    _mkdir(dir);   // one level: the parent must exist
-    for (int k = 0; k < n; k++) dump_save(dir, "", jobs[k].im, jobs[k].px, jobs[k].bpp);
-    VLOG("dumped %d render targets to %s", n, dir);
+    if (dir) {
+        _mkdir(dir);   // one level: the parent must exist
+        for (int k = 0; k < n; k++) dump_save(dir, "", jobs[k].im, jobs[k].px, jobs[k].bpp);
+    }
+    // One line per target: what each stage of the frame is worth, so a brightness change is traced to the first output
+    // that moved rather than inferred from the finished picture.
+    for (int k = 0; k < n; k++) {
+        const vkb_image *im = jobs[k].im;
+        dump_lum l = dump_mean(im, jobs[k].px, jobs[k].bpp, im->width * im->height);
+        VLOG("[dump-lum] %llu target %llu fmt %#x %ux%u mean %.4f black %.3f", (unsigned long long)g_dump_present,
+             (unsigned long long)im->serial, im->d.format, im->width, im->height, l.mean, l.black);
+    }
+    VLOG("dumped %d render targets%s%s%s", n, dir ? " to " : "", dir ? dir : "",
+         skipped ? " (budget reached: later targets left out)" : "");
     {   // GPU-written textures that share memory (aliasing): each is a separate image here
         int said = 0;
         vkb_lock(&g_mu, LK_IMAGES);
@@ -2843,7 +2911,8 @@ void vkb_tex_dump(const char *dir) {
         pthread_mutex_unlock(&g_mu);
     }
     // TOTK_DUMP_MEM=<guest address>:<bytes>[,...]: raw guest memory (GPU-written buffers) as <dir>/mem_<address>.bin
-    for (const char *p = getenv("TOTK_DUMP_MEM"); p && *p;) {
+    // (skipped without a directory: the luminance-only run has nowhere to put them)
+    for (const char *p = dir ? getenv("TOTK_DUMP_MEM") : NULL; p && *p;) {
         char *end;
         unsigned long long addr = strtoull(p, &end, 0), size = *end == ':' ? strtoull(end + 1, &end, 0) : 0;
         if (addr && size && size < (64u << 20)) {

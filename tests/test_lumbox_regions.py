@@ -105,6 +105,22 @@ int main(void) {
         self.assertEqual(sorted(summaries), [('0', '2', '0.1961', '1'), ('1', '2', '0.1961', '1')])
         self.assertIn('2 frames had two regions jump together', log)
 
+    def test_a_jump_frames_dump_runs_after_its_own_pixels_are_saved(self):
+        """vkb_tex_dump starts a new submission, and a submission reuses its upload memory from its start.
+
+        The frame's readback (px) points into that memory, so dumping render targets at the jump - while px is
+        still the picture - saves the dump's own copies instead: the jump frame came back striped and was read as
+        a dimmed mountain (2026-12-03). The dump has to run after this present saved its frame and kept prev_px.
+        """
+        source = (ROOT / 'src/gfx/vkb_tex.c').read_text()
+        body = function(source, 'void vkb_tex_lumlog(const tex_t *t, uint64_t present) {')
+        self.assertLess(body.index('dump_save(dir, prefix, im, px, bpp)'), body.index('vkb_tex_dump(dump_dir)'),
+                        'the jump frame must be dumped after its own copy is out of the upload ring')
+        self.assertLess(body.index('memcpy(prev_px, px, bytes)'), body.index('vkb_tex_dump(dump_dir)'))
+        # the request is only recorded where the jump is seen, so a frame without a jump cannot dump
+        self.assertLess(body.index('snprintf(dump_dir, sizeof dump_dir'), body.index('} else if (save_left > 0)'))
+        self.assertIn('char prefix[32], dump_dir[512] = ""', body)
+
     def test_budget_is_computed_before_the_first_region_is_placed(self):
         """A zero budget would drop every region, which reads as a region that never changed."""
         source = (ROOT / 'src/gfx/vkb_tex.c').read_text()
