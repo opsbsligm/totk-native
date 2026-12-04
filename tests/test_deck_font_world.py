@@ -28,6 +28,49 @@ class WorldResources(unittest.TestCase):
         for broken in (data[:-1],b'',data[:12]):
             with self.assertRaises(ValueError):w.world_font_ref(broken)
 
+    def test_all_do_command_variants_display_deck_face_buttons(self):
+        # First two groups both highlight east. "Jump in" uses the second.
+        groups = (
+            ('T_B_00', 'T_X_00', 'T_Y_00'),
+            ('T_B_01', 'T_X_02', 'T_Y_03'),
+            ('T_A_01', 'T_X_01', 'T_Y_01'),
+            ('T_A_02', 'T_B_02', 'T_Y_02'),
+            ('T_A_03', 'T_B_03', 'T_X_03'),
+        )
+
+        def layout(panes, lookups=None):
+            body = bytearray()
+            for name, label in panes:
+                section = bytearray(176)
+                struct.pack_into('<4sI4x24s', section, 0, b'txt1', len(section), name.encode())
+                struct.pack_into('<I', section, 100, 168)
+                struct.pack_into('<I', section, 128, 172)
+                section[168:172] = (label + '\0').encode('utf-16-le')
+                section[172:174] = b'*\0'
+                if lookups and name in lookups:
+                    call = lookups[name].encode().ljust(8, b'\0')
+                    section.extend(call)
+                    struct.pack_into('<I', section, 128, 176)
+                    struct.pack_into('<I', section, 4, len(section))
+                body.extend(section)
+            return struct.pack('<4sHHIIHH', b'FLYT', 0xfeff, 20, 0x9000000,
+                               20 + len(body), len(panes), 0) + body
+
+        originals = ('BXY', 'BXY', 'AXY', 'ABY', 'ABX')
+        replacements = ('AYX', 'AYX', 'BYX', 'BAX', 'BAY')
+        original = [pane for names, labels in zip(groups, originals) for pane in zip(names, labels)]
+        expected = [pane for names, labels in zip(groups, replacements) for pane in zip(names, labels)]
+        unrelated = [('T_GuideA_01', 'A'), ('T_Plus_00', '+')]
+        keys = {'A': '=T_A_01', 'B': '=T_B_00', 'X': '=T_X_00', 'Y': '=T_Y_00'}
+        self.assertEqual(w.dim_letters(layout(original + unrelated)),
+                         layout(expected + unrelated, lookups={name: keys[label] for name, label in expected}))
+        with self.assertRaisesRegex(ValueError, 'Unexpected dim button text lookup'):
+            w.dim_letters(layout(original, lookups={'T_B_00': '=other'}))
+        for invalid in (original[1:], original + [original[0]], [('T_B_00', 'A')] + original[1:]):
+            with self.subTest(panes=len(invalid)):
+                with self.assertRaises(ValueError):
+                    w.dim_letters(layout(invalid))
+
     def test_allocations_change_only_requested_existing_entries(self):
         names=['Font/a.bfarc','Font/b.bfarc','unrelated']
         entries=sorted((binascii.crc32(n.encode()),0x12000+i) for i,n in enumerate(names))
