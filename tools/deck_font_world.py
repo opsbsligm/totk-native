@@ -19,6 +19,14 @@ RESTBL_SHA = 'cd61b042367ca49b5b80cb9af156c696aede092ada0c7f6917b09990bae040f0'
 COMMON_SHA = '613af5ec5547e27a025d0b603ef91fa48912c5109c1fffb7917276d1fd98d424'
 WORLD_LAYOUTS = ('PaControllerKey_00', 'PaGuideKeySmoke_00', 'PaGuideKeySmokeSpecial_00',
                  'PaAttachTargetSelectCommand_00', 'PaAttachTargetSelectCommandLeft_00')
+# DoCommand has separate dim text panes for each highlighted button, including
+# two sets for the east action. The active icon is a separate texture.
+DIM_FACE_PANES = {
+    'A': ('T_B_00', (1, 2, 3)),
+    'B': ('T_A_01', (0, 1, 2, 3)),
+    'X': ('T_Y_00', (0, 1, 2, 3)),
+    'Y': ('T_X_00', (0, 1, 2, 3)),
+}
 
 
 def sarc_pack(files):
@@ -110,16 +118,45 @@ def world_font_ref(data):
 
 
 def dim_letters(data):
-    out = bytearray(data); changed = set(); labels = {'T_B_00': ('B', 'A'), 'T_X_00': ('X', 'Y'), 'T_Y_00': ('Y', 'X')}
+    if len(data) < 20:
+        raise ValueError('Invalid layout')
+    header_size = struct.unpack_from('<H', data, 6)[0]
+    out = bytearray(data[:header_size])
+    remaining = {
+        f'T_{original}_{index:02d}': (original, deck)
+        for original, (deck, indexes) in DIM_FACE_PANES.items()
+        for index in indexes
+    }
+    expected = set(remaining)
     for tag, at, size in sections(data):
-        if tag != b'txt1' or size < 172: continue
+        if tag != b'txt1' or size < 36:
+            out.extend(data[at:at + size])
+            continue
         name = data[at + 12:at + 36].split(b'\0')[0].decode('ascii')
-        if name not in labels: continue
+        if name not in expected:
+            out.extend(data[at:at + size])
+            continue
+        if name not in remaining or size < 174:
+            raise ValueError(f'Invalid dim button pane: {name}')
+        original, target = remaining.pop(name)
         off = struct.unpack_from('<I', data, at + 100)[0]
-        if name in changed or not 168 <= off <= size - 4 or data[at + off:at + off + 4] != (labels[name][0] + '\0').encode('utf-16-le'):
-            raise ValueError('Unexpected dim button label')
-        struct.pack_into('<H', out, at + off, ord(labels[name][1])); changed.add(name)
-    if changed != set(labels): raise ValueError('Missing dim button labels')
+        if not 168 <= off <= size - 4 or data[at + off:at + off + 4] != (original + '\0').encode('utf-16-le'):
+            raise ValueError(f'Unexpected dim button label: {name}')
+        call = struct.unpack_from('<I', data, at + 128)[0]
+        if call != off + 4 or call > size - 2 or data[at + call:at + call + 2] != b'*\0':
+            raise ValueError(f'Unexpected dim button text lookup: {name}')
+        pane = bytearray(data[at:at + size])
+        struct.pack_into('<H', pane, off, ord(target[2]))
+        # The layout reader substitutes the pane name for "*". Use an explicit
+        # LayoutMsg key to keep localised captions and change only the face label.
+        text_id = ('=' + target + '\0').encode('ascii')
+        pane.extend(text_id.ljust((len(text_id) + 3) & ~3, b'\0'))
+        struct.pack_into('<I', pane, 128, size)
+        struct.pack_into('<I', pane, 4, len(pane))
+        out.extend(pane)
+    if remaining:
+        raise ValueError('Missing dim button labels: ' + ', '.join(sorted(remaining)))
+    struct.pack_into('<I', out, 12, len(out))
     return bytes(out)
 
 
