@@ -111,6 +111,7 @@ static int parse_stick_command(const char *line, unsigned long long *seq, int ax
 
 /* Opt-in local test input. Sequence:key*hold, one line per command; frame clock. */
 static void input_fifo_tick(uint64_t frame) {
+    /* FIFO acknowledgements share stderr with the render probes. Keep stdio writers on the same stream. */
     static int fd = -2, dropping;
     static char line[128];
     static size_t used;
@@ -132,11 +133,11 @@ static void input_fifo_tick(uint64_t frame) {
         if (candidate < 0 || fstat(candidate, &st) || !S_ISFIFO(st.st_mode) ||
             st.st_uid != geteuid() || (st.st_mode & 0077)) {
             if (candidate >= 0) close(candidate);
-            dprintf(STDERR_FILENO, "[totk-input] rejected FIFO: expected private owner-only pipe\n");
+            fprintf(stderr, "[totk-input] rejected FIFO: expected private owner-only pipe\n");
             return;
         }
         fd = candidate;
-        dprintf(STDERR_FILENO, "[totk-input] FIFO ready\n");
+        fprintf(stderr, "[totk-input] FIFO ready\n");
     }
     if (fd < 0) return;
     /* Bound work even if a writer floods the diagnostic pipe. */
@@ -158,7 +159,7 @@ static void input_fifo_tick(uint64_t frame) {
         if (code >= 0 && seq > last && hold >= 1 && hold <= 1800) {
             last = seq; release[code] = frame + hold;
             runtime_input_key((unsigned)code, 1);
-            dprintf(STDERR_FILENO, "[totk-input] seq=%llu key=%s frame=%llu release=%llu\n",
+            fprintf(stderr, "[totk-input] seq=%llu key=%s frame=%llu release=%llu\n",
                     seq, key, (unsigned long long)frame, (unsigned long long)release[code]);
         } else if (!dropping && parse_stick_command(line, &seq, axes, &hold) &&
                    seq > last && hold >= 1 && hold <= 1800) {
@@ -168,9 +169,9 @@ static void input_fifo_tick(uint64_t frame) {
             for (int i = 0; i < 4; i++)
                 stick[i] = axes[i] < -32767 ? -32767 : axes[i] > 32767 ? 32767 : axes[i];   /* npad sticks are int16 units */
             gamepad_set_fifo(&(RuntimeGamepadState){.lx = stick[0], .ly = stick[1], .rx = stick[2], .ry = stick[3], .connected = 1});
-            dprintf(STDERR_FILENO, "[totk-input] seq=%llu stick=(%d,%d,%d,%d) frame=%llu release=%llu\n",
+            fprintf(stderr, "[totk-input] seq=%llu stick=(%d,%d,%d,%d) frame=%llu release=%llu\n",
                     seq, axes[0], axes[1], axes[2], axes[3], (unsigned long long)frame, (unsigned long long)fifo_release);
-        } else dprintf(STDERR_FILENO, "[totk-input] rejected command\n");
+        } else fprintf(stderr, "[totk-input] rejected command\n");
         used = 0; dropping = 0;
     }
 }
