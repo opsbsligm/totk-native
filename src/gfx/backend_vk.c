@@ -2989,6 +2989,7 @@ void mtl_exec(const uint8_t *p) {
 }
 static int chunk_end_at(const mt_chunk *c, int hidx, const uint8_t *p);
 static void walk_command(uint32_t op, const uint8_t *a);
+static int mt_condition_next(const mt_chunk *c);
 static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_chunk *c) {   // 1: stopped at the chunk's end
     for (;;) {
         op_hdr h;
@@ -3052,8 +3053,8 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
         case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BIND_SAMP: break;
         // rendering enable / conditional rendering: draws and clears are skipped while off (dispatches are not)
         case OP_RENDER_ENABLE: g_render_off = !((const p_flag *)a)->value; break;
-        case OP_RENDER_COND:   // a chunk: as the walk evaluated it, in order (in the command's pad: 1 enabled, 2 disabled)
-            g_render_off = mode == EX_CHUNK ? ((const p_render_cond *)a)->pad == 2 : !cond_eval((const p_render_cond *)a);
+        case OP_RENDER_COND:
+            g_render_off = mode == EX_CHUNK ? mt_condition_next(c) : !cond_eval((const p_render_cond *)a);
             break;
         case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, a + 8, 8); update_buffer(d, n, a + 16); break; }
         default:
@@ -3221,12 +3222,15 @@ struct mt_chunk {
     int h0, h1; const uint8_t *p0, *p1;   // its first command, and the one after its last (h1 == the handle count: the end)
     uint64_t seq;                         // the position before its first command
     void *state; p_set_rt rt; int render_off; int64_t stride;   // the state it starts in
+    uint8_t *conditions;
+    size_t condition_count, condition_capacity;
     VkCommandBuffer cb;
     vkb_trk trk;
     uint64_t draws, ns;                   // the log line: its draws and dispatches, its recording time
 };
 static mt_chunk g_ch[MT_MAXCH];
 static int g_nch;
+static __thread size_t t_condition_next;
 static const uint64_t *g_mt_h;
 static int g_mt_n, g_mt_threads;
 static pthread_mutex_t g_mt_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -3319,6 +3323,27 @@ void vkb_pro_end(void) {
     pthread_mutex_unlock(&g_pro_mu);
 }
 
+// Save decisions by execution occurrence. A submission may replay a single
+// handle more than once, with counter reports changing its answer between uses.
+static void mt_condition_walk(const p_render_cond *command) {
+    mt_chunk *c = &g_ch[g_nch];
+    if (c->condition_count == c->condition_capacity) {
+        if (c->condition_capacity > SIZE_MAX / 2) die("too many rendering conditions");
+        const size_t capacity = c->condition_capacity ? 2 * c->condition_capacity : 16;
+        uint8_t *conditions = realloc(c->conditions, capacity);
+        if (!conditions) die("rendering conditions");
+        c->conditions = conditions;
+        c->condition_capacity = capacity;
+    }
+    g_render_off = !cond_eval(command);
+    c->conditions[c->condition_count++] = (uint8_t)g_render_off;
+}
+
+static int mt_condition_next(const mt_chunk *c) {
+    if (t_condition_next == c->condition_count) die("missing recorded rendering condition");
+    return c->conditions[t_condition_next++];
+}
+
 static int chunk_end_at(const mt_chunk *c, int hidx, const uint8_t *p) { return hidx == c->h1 && p == c->p1; }
 static vkb_cnt g_mt_rec_ns;   // chunk recording time, all threads (the log line)
 static void mt_record(mt_chunk *c) {
@@ -3340,10 +3365,12 @@ static void mt_record(mt_chunk *c) {
     g_in_pass = 0;
     vkb_stores_take();
     t_seq = c->seq;
+    t_condition_next = 0;
     for (int i = c->h0; i < g_mt_n; i++) {
         const uint8_t *p = i == c->h0 ? c->p0 : (const uint8_t *)(uintptr_t)g_mt_h[i];
         if (chunk_end_at(c, i, p) || exec_ops(p, 0, EX_CHUNK, i, c)) break;
     }
+    if (t_condition_next != c->condition_count) die("unused recorded rendering condition");
     pass_end_why(PE_SUBMIT);
     vk.vkEndCommandBuffer(c->cb);
     vkb_trk_set(NULL);
@@ -3391,6 +3418,7 @@ static void chunk_open(int hidx, const uint8_t *p) {   // a chunk starts at p, i
     c->rt = g_rt;
     c->render_off = g_render_off;
     c->stride = vkb_copy_stride_get();
+    c->condition_count = 0;
     g_mt_draws = 0;
 }
 static void chunk_close(int hidx, const uint8_t *p) {   // the open chunk ends before p: recording threads may take it
@@ -3436,12 +3464,7 @@ static void walk_command(uint32_t op, const uint8_t *a) {
         break;
     case OP_DISPATCH: g_mt_draws++; vkb_draw_prescan(a, 0, 1); break;
     case OP_RENDER_ENABLE: g_render_off = !((const p_flag *)a)->value; break;
-    case OP_RENDER_COND: {   // evaluated here, in order; the chunk reads the answer from the command
-        p_render_cond *r = (p_render_cond *)(uintptr_t)a;
-        g_render_off = !cond_eval(r);
-        r->pad = g_render_off ? 2 : 1;
-        break;
-    }
+    case OP_RENDER_COND: mt_condition_walk((const p_render_cond *)a); break;
     default: break;
     }
 }
