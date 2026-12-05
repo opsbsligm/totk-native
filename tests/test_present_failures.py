@@ -13,7 +13,15 @@ class PresentFailures(unittest.TestCase):
             p=Path(folder);source=p/'present_faults.c';binary=p/'present_faults'
             source.write_text(r'''
 #include <assert.h>
+#include <unistd.h>
 #include "vk/present.c"
+
+// A raw stderr write bypasses the stream lock and can split a source-image log line.
+ssize_t __real_write(int fd, const void *data, size_t size);
+ssize_t __wrap_write(int fd, const void *data, size_t size) {
+    assert(fd != STDERR_FILENO);
+    return __real_write(fd, data, size);
+}
 VkFunctions vk;VkContext vkc;
 static int scenario,created,destroyed,view_calls;
 int vk_check(VkResult r,const char *what) {(void)what;return r==VK_SUCCESS;}
@@ -97,8 +105,10 @@ int main(void) {
 ''')
             flags=shlex.split(subprocess.check_output(['pkg-config','--cflags','--libs','sdl3','vulkan'],text=True))
             subprocess.run(['cc','-std=gnu17','-ffunction-sections','-fdata-sections','-I',str(ROOT/'src'),
-                str(source),str(ROOT/'src/vk/probe_present.c'),'-Wl,--gc-sections',*flags,'-pthread','-lm',
+                str(source),str(ROOT/'src/vk/probe_present.c'),'-Wl,--gc-sections,--wrap=write',*flags,'-pthread','-lm',
                 '-o',str(binary)],check=True)
             env={k:v for k,v in os.environ.items() if not k.startswith('TOTK_PRESENT_PROBE')}
             subprocess.run([str(binary)],env=env,check=True)
-            subprocess.run([str(binary)],env={**env,'TOTK_PRESENT_PROBE':'4x3'},check=True)
+            configured=subprocess.run([str(binary)],env={**env,'TOTK_PRESENT_PROBE':'4x3'},
+                                      check=True,capture_output=True,text=True)
+            self.assertIn('[totk-probe] armed 4x3 ',configured.stderr)

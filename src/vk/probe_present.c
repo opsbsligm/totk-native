@@ -6,11 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #define PROBE_TAG "[totk-probe] "
 
-// The replay and input threads log to the same file. Write the complete record in one call so its columns stay usable.
+// Use the same stderr stream as the source-image probe. A raw fd write can split a concurrent stdio record.
 static void LOG(const char *format, ...) {
     char line[768] = PROBE_TAG;
     const size_t prefix = sizeof PROBE_TAG - 1;
@@ -22,7 +21,7 @@ static void LOG(const char *format, ...) {
     if (length < 0) return;
     size_t used = prefix + ((size_t)length < capacity ? (size_t)length : capacity - 1);
     line[used++] = '\n';
-    (void)write(STDERR_FILENO, line, used);
+    (void)fwrite(line, 1, used, stderr);
 }
 
 enum { MAX_CELLS = 256, MAX_BYTES = 8 << 20, MAX_FRAMES = 3600, MAX_EVENTS = 8 };
