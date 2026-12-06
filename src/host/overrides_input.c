@@ -174,6 +174,8 @@ static void input_fifo_tick(uint64_t frame) {
         } else fprintf(stderr, "[totk-input] rejected command\n");
         used = 0; dropping = 0;
     }
+    // Publish test-input acknowledgements even when no render diagnostics flush the redirected stream.
+    if (n > 0) fflush(stderr);
 }
 
 void runtime_input_script_tick(uint64_t frame) {
