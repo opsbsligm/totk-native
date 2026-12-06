@@ -1,5 +1,6 @@
 """Execute the production pool merge, including the CPU-write regression."""
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,35 @@ int main(int argc,char **argv) {
             assert(!g_pools[0].uploads->dirty && !g_pools[0].uploads->present[4]);
             pc_free_uploads(g_pools[0].uploads);free(copy);free(game);return 0;
         }
+        int terrain_ordering_disabled = !strcmp(argv[1],"ordered-multi-block-disabled");
+        if(terrain_ordering_disabled || !strcmp(argv[1],"ordered-multi-block")) {
+            enum { FIRST = 512, BYTES = 2368, END = FIRST + BYTES };
+            VkDescriptorBufferInfo binding={7,FIRST,BYTES};
+            pc_track_upload_bytes(lo+FIRST,binding,BYTES+1,2,1);
+            assert(!g_pools[0].uploads);
+            g_fence=1;
+            vkb_pool_track_terrain_c16_upload(lo+FIRST,(VkDescriptorBufferInfo){7,FIRST,BYTES-1});
+            vkb_pool_track_terrain_c16_upload(lo+FIRST,(VkDescriptorBufferInfo){8,FIRST,BYTES});
+            assert(!g_pools[0].uploads);
+            vkb_pool_track_terrain_c16_upload(lo+FIRST,(VkDescriptorBufferInfo){7,FIRST,4096});
+            memset(game+FIRST-1,60,BYTES+2);dirty=1;
+            sync_used(2);
+            assert(copy[FIRST-1]==60 && copy[END]==60);
+            if(terrain_ordering_disabled) {
+                assert(!g_pools[0].uploads && copy[FIRST]==60 && copy[END-1]==60);
+                free(copy);free(game);return 0;
+            }
+            unsigned covered=0;
+            for(pc_ordered_upload *u=g_pools[0].uploads;u;u=u->next) {
+                assert(u->address==lo+FIRST+covered && u->last_use==2 && u->dirty && u->c16);
+                for(unsigned i=0;i<u->size;i++) {
+                    assert(u->present[i] && u->data[i]==60 && copy[FIRST+covered+i]==10);
+                }
+                covered+=u->size;
+            }
+            assert(covered==BYTES);
+            pc_free_uploads(g_pools[0].uploads);free(copy);free(game);return 0;
+        }
         if(!strncmp(argv[1],"copy-race",9) || !strcmp(argv[1],"dirty-race")) {
             int unaligned=strstr(argv[1],"unaligned") || strstr(argv[1],"tail");
             size_t off=unaligned?1:0,bytes=unaligned?4094:4096;
@@ -232,6 +262,15 @@ int main(int argc,char **argv) {
 
     def test_ordered_upload_tracks_overlapping_bindings_and_pool_reuse(self):
         subprocess.run([str(self.binary), 'ordered-rebinding'], check=True, timeout=8)
+
+    def test_ordered_upload_covers_multiple_blocks_and_stops_at_the_range_end(self):
+        env = os.environ.copy()
+        env.pop('TOTK_VK_ORDERED_C16_UPLOAD', None)
+        subprocess.run([str(self.binary), 'ordered-multi-block'], env=env, check=True, timeout=8)
+
+    def test_terrain_ordered_upload_can_be_disabled(self):
+        env = dict(os.environ, TOTK_VK_ORDERED_C16_UPLOAD='0')
+        subprocess.run([str(self.binary), 'ordered-multi-block-disabled'], env=env, check=True, timeout=8)
 
     def test_unsafe_conditions_fail_explicitly(self):
         for case in ['watch-lost', 'pending-limit', 'snapshot-limit', 'snapshot-memory',

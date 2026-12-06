@@ -138,6 +138,7 @@ uint64_t vkb_shadow_bytes(void);
 // Experimental host-visible pool copies (Linux integrated GPUs).
 int vkb_pool_copies(void);
 void vkb_pool_track_ordered_upload(uint64_t addr, VkDescriptorBufferInfo binding);
+void vkb_pool_track_terrain_c16_upload(uint64_t addr, VkDescriptorBufferInfo binding);
 uint32_t vkb_poolmem_alloc(VkBuffer buf, uint8_t **map);
 void vkb_poolmem_free(uint32_t h);
 uint64_t vkb_poolmem_bytes(void);

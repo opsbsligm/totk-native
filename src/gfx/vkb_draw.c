@@ -1063,6 +1063,11 @@ static void write_stage(writes_t *W, VkDescriptorSet set, const vkb_shader *sh, 
             const p_bind_buf *u = &S.ubo[stage][slot - 3];
             // Only uniform descriptors have the 64 KiB cap; device alignments can be equal.
             info = guest_range(u->addr, u->size > 65536 ? 65536 : u->size, ua, 1);
+            // This terrain fragment shader reads C16 after an inline update. Keep later host uploads in queue order
+            // for the pool backing that descriptor, including any older draw still reading the same bytes.
+            if (stage == 1 && slot == 16 && sh->key && info.buffer != g_zero &&
+                !strcmp(sh->key, "fcd1a8d9b3189c368c4e6205735c2ebba6108282cef5d8a2e88665368d08a1f6"))
+                vkb_pool_track_terrain_c16_upload(u->addr, info);
             if (info.buffer == g_zero && u->addr) {
                 vkb_audit(A_UBO_MISSING, sh->key);
                 static int said;

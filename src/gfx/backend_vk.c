@@ -463,12 +463,12 @@ uint64_t vkb_pool_lock_count(void) { return atomic_load_explicit(&g_pool_locks, 
 // fence 0: in the submission being recorded. was: game memory's bytes [lo, hi) at its submission's sync (NULL: none
 // taken until sync; an unsafe snapshot budget fails explicitly).
 typedef struct { uint64_t lo, hi, fence; VkBuffer buf; uint8_t *was; } pc_range;
-enum { PC_SNAP_MAX = 16 << 20, PC_ORDERED_BYTES = 256 };
+enum { PC_SNAP_MAX = 16 << 20, PC_ORDERED_BYTES = 256, C16_UPDATE_BYTES = 2368 };
 struct pc_ordered_upload {
     pc_ordered_upload *next;
     uint64_t address, last_use;
     unsigned size;
-    int dirty;
+    int dirty, c16;
     uint8_t data[PC_ORDERED_BYTES], present[PC_ORDERED_BYTES];
 };
 static pc_range *g_pc_pend;   // g_pc_mu: GPU writes not yet in game memory
@@ -497,14 +497,18 @@ static void pc_free_uploads(pc_ordered_upload *upload) {
 }
 
 // A range belongs to the live pool that backs the descriptor, not to a reused guest address.
-static void pc_track_upload(uint64_t addr, VkDescriptorBufferInfo binding, uint64_t fence) {
-    const unsigned size = binding.range < PC_ORDERED_BYTES ? (unsigned)binding.range : PC_ORDERED_BYTES;
-    if (!addr || !size || !binding.buffer) return;
+static void pc_track_upload_bytes(uint64_t addr, VkDescriptorBufferInfo binding, unsigned size, uint64_t fence, int c16) {
+    if (!addr || !size || size > binding.range || !binding.buffer) return;
     pool_lock();
     pool_ent *p = (pool_ent *)pool_find((uintptr_t)addr, size);
-    if (p && p->cmap && p->buf == binding.buffer && addr - p->base == binding.offset) {
-        pthread_mutex_lock(&g_pc_mu);
-        pc_ordered_upload **link = &p->uploads;
+    if (!p || !p->cmap || p->buf != binding.buffer || addr - p->base != binding.offset) {
+        pool_unlock();
+        return;
+    }
+    pthread_mutex_lock(&g_pc_mu);
+    pc_ordered_upload **link = &p->uploads;
+    while (size) {
+        const unsigned part = size < PC_ORDERED_BYTES ? size : PC_ORDERED_BYTES;
         while (*link && (*link)->address < addr) link = &(*link)->next;
         pc_ordered_upload *upload = *link;
         if (!upload || upload->address != addr) {
@@ -514,17 +518,35 @@ static void pc_track_upload(uint64_t addr, VkDescriptorBufferInfo binding, uint6
             upload->next = *link;
             *link = upload;
         }
-        if (size > upload->size) upload->size = size;
+        if (part > upload->size) upload->size = part;
         upload->last_use = fence;
-        pthread_mutex_unlock(&g_pc_mu);
+        upload->c16 |= c16;
+        addr += part;
+        size -= part;
     }
+    pthread_mutex_unlock(&g_pc_mu);
     pool_unlock();
+}
+
+static void pc_track_upload(uint64_t addr, VkDescriptorBufferInfo binding, uint64_t fence) {
+    const unsigned bytes = binding.range < PC_ORDERED_BYTES ? (unsigned)binding.range : PC_ORDERED_BYTES;
+    pc_track_upload_bytes(addr, binding, bytes, fence, 0);
 }
 
 void vkb_pool_track_ordered_upload(uint64_t addr, VkDescriptorBufferInfo binding) {
     if (!vkb_pool_copies()) return;
     const char *disabled = getenv("TOTK_VK_NO_ORDERED_EXPOSURE_UPLOAD");
     if (!disabled || strcmp(disabled, "1")) pc_track_upload(addr, binding, g_fence + 1);
+}
+
+void vkb_pool_track_terrain_c16_upload(uint64_t addr, VkDescriptorBufferInfo binding) {
+    if (binding.range < C16_UPDATE_BYTES || !vkb_pool_copies()) return;
+    static __thread int enabled = -1;
+    if (enabled < 0) {
+        const char *option = getenv("TOTK_VK_ORDERED_C16_UPLOAD");
+        enabled = !option || !strcmp(option, "1");
+    }
+    if (enabled) pc_track_upload_bytes(addr, binding, C16_UPDATE_BYTES, g_fence + 1, 1);
 }
 
 // Keep ranges while a submission can still access them. Overlapping bindings only stage each byte once.
@@ -3113,6 +3135,11 @@ static VkCommandBuffer pc_record_ordered_uploads(uint64_t fence) {
             }
             if (!cb) cb = wp_get(g_cur, VKB_MAXREC);
             pc_emit_upload(cb, p, upload, ranges, count);
+            static int c16_reported;
+            if (upload->c16 && !c16_reported) {
+                VLOG("C16 queue-ordered uploads active");
+                c16_reported = 1;
+            }
             memset(upload->present, 0, upload->size);
             upload->dirty = 0;
         }
