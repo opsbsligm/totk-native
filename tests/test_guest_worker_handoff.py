@@ -24,14 +24,24 @@ class BackEdge:
 
 class GuestWorkerHandoff(unittest.TestCase):
     def test_back_edge_keeps_the_original_condition(self):
-        pc = 0x8005ab9a8
-        source = BackEdge(0x54ffcc41)
-        condition = source.lift(pc).cond
-        self.assertEqual(PATCHES[pc](source, pc),
-                         f'if ({condition}) {{ extern void runtime_guest_worker_handoff(void); '
-                         'runtime_guest_worker_handoff(); goto L_8005ab330; }')
-        with self.assertRaisesRegex(SystemExit, 'guest_worker_handoff.*expected'):
-            PATCHES[pc](BackEdge(0xd503201f), pc)
+        edges = (
+            (0x8005a2068, 0x54fffd6a, 0x8005a2014),
+            (0x8005a4d34, 0x54ffed23, 0x8005a4ad8),
+            (0x8005a4dd4, 0x54fffb61, 0x8005a4d40),
+            (0x8005a5cc8, 0x54fffb41, 0x8005a5c30),
+            (0x8005a5d18, 0x54ff8843, 0x8005a4e20),
+            (0x8005a7ab4, 0x54fffd61, 0x8005a7a60),
+            (0x8005ab9a8, 0x54ffcc41, 0x8005ab330),
+        )
+        for pc, word, target in edges:
+            with self.subTest(pc=hex(pc)):
+                source = BackEdge(word)
+                condition = source.lift(pc).cond
+                self.assertEqual(PATCHES[pc](source, pc),
+                                 f'if ({condition}) {{ extern void runtime_guest_worker_handoff(void); '
+                                 f'runtime_guest_worker_handoff(); goto L_{target:x}; }}')
+                with self.assertRaisesRegex(SystemExit, 'guest_worker_handoff.*expected'):
+                    PATCHES[pc](BackEdge(0xd503201f), pc)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux host runtime')
     def test_default_and_enabled_worker_handoff(self):

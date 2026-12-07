@@ -38,11 +38,25 @@ def drs_scale(gen, addr):
             'c->x[23] = s ? s : 0x3f800000u; }')
 
 
+# Keep the original 1.4.3 branch decision at each cooperative preemption point.
+# The additional edges surround blocks sampled in the recurring f_8005a1e60 work.
+WORKER_HANDOFF_EDGES = {
+    0x8005a2068: (0x54fffd6a, 0x8005a2014),
+    0x8005a4d34: (0x54ffed23, 0x8005a4ad8),
+    0x8005a4dd4: (0x54fffb61, 0x8005a4d40),
+    0x8005a5cc8: (0x54fffb41, 0x8005a5c30),
+    0x8005a5d18: (0x54ff8843, 0x8005a4e20),
+    0x8005a7ab4: (0x54fffd61, 0x8005a7a60),
+    0x8005ab9a8: (0x54ffcc41, 0x8005ab330),
+}
+
+
 def guest_worker_handoff(gen, addr):
-    """Preserve the branch condition and allow host preemption only when the worker takes the back edge."""
-    expect(gen, addr, 0x54ffcc41, 'guest_worker_handoff')
+    """Allow preemption only after the verified original condition selects the back edge."""
+    word, target = WORKER_HANDOFF_EDGES[addr]
+    expect(gen, addr, word, 'guest_worker_handoff')
     insn = gen.lift(addr)
-    if insn.kind != 'bcond' or insn.target != 0x8005ab330:
+    if insn.kind != 'bcond' or insn.target != target:
         raise SystemExit(f'guest worker back edge at {addr:#x} did not decode as expected')
     return (f'if ({insn.cond}) {{ extern void runtime_guest_worker_handoff(void); '
             f'runtime_guest_worker_handoff(); goto L_{insn.target:x}; }}')
@@ -50,5 +64,5 @@ def guest_worker_handoff(gen, addr):
 PATCHES = {
     0x8005843e0: drs_off,
     0x800584c44: drs_scale,
-    0x8005ab9a8: guest_worker_handoff,
+    **dict.fromkeys(WORKER_HANDOFF_EDGES, guest_worker_handoff),
 }
