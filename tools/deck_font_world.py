@@ -24,8 +24,8 @@ WORLD_LAYOUTS = ('PaControllerKey_00', 'PaGuideKeySmoke_00', 'PaGuideKeySmokeSpe
 DIM_FACE_PANES = {
     'A': ('T_B_00', (1, 2, 3)),
     'B': ('T_A_01', (0, 1, 2, 3)),
-    'X': ('T_Y_00', (0, 1, 2, 3)),
-    'Y': ('T_X_00', (0, 1, 2, 3)),
+    'X': ('T_X_00', (0, 1, 2, 3)),
+    'Y': ('T_Y_00', (0, 1, 2, 3)),
 }
 
 

@@ -57,7 +57,7 @@ class WorldResources(unittest.TestCase):
                                20 + len(body), len(panes), 0) + body
 
         originals = ('BXY', 'BXY', 'AXY', 'ABY', 'ABX')
-        replacements = ('AYX', 'AYX', 'BYX', 'BAX', 'BAY')
+        replacements = ('AXY', 'AXY', 'BXY', 'BAY', 'BAX')
         original = [pane for names, labels in zip(groups, originals) for pane in zip(names, labels)]
         expected = [pane for names, labels in zip(groups, replacements) for pane in zip(names, labels)]
         unrelated = [('T_GuideA_01', 'A'), ('T_Plus_00', '+')]
