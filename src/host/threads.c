@@ -184,12 +184,14 @@ void runtime_core_checkpoint(void) {
 }
 // The worker also has a preemption point on its checked 1.4.3 loop back edge.
 static pthread_once_t g_worker_handoff_once = PTHREAD_ONCE_INIT;
-static int g_worker_handoff_enabled;
+static enum { WORKER_HANDOFF_OFF, WORKER_HANDOFF_ON, WORKER_HANDOFF_AT_30 } g_worker_handoff;
 static _Atomic uint64_t g_worker_handoffs;
+extern int nd_control_fps_limit(void) __attribute__((weak));
 
 static void configure_worker_handoff(void) {
     const char *value = getenv("TOTK_GUEST_WORKER_HANDOFF");
-    g_worker_handoff_enabled = value && !strcmp(value, "1");
+    if (value && !strcmp(value, "1")) g_worker_handoff = WORKER_HANDOFF_ON;
+    else if (value && !strcmp(value, "auto")) g_worker_handoff = WORKER_HANDOFF_AT_30;
 }
 
 uint64_t runtime_guest_worker_handoff_count(void) {
@@ -198,9 +200,12 @@ uint64_t runtime_guest_worker_handoff_count(void) {
 
 void runtime_guest_worker_handoff(void) {
     pthread_once(&g_worker_handoff_once, configure_worker_handoff);
-    if (!g_worker_handoff_enabled) return;
+    if (g_worker_handoff == WORKER_HANDOFF_OFF) return;
     thr_t *t = me_or_null();
     if (!t || !atomic_load_explicit(&t->preempt, memory_order_relaxed)) return;
+    // The touch panel can change the requested cap while the guest is running.
+    if (g_worker_handoff == WORKER_HANDOFF_AT_30 &&
+        (!nd_control_fps_limit || nd_control_fps_limit() != 30)) return;
 
     pthread_mutex_lock(&G);
     const int core = t->cur_core;

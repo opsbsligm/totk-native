@@ -26,7 +26,9 @@ class Boundaries(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             directory = Path(tmp)
             (directory / 'bundle.json').write_text(json.dumps(dict(schema=1, version='1.4.3', files={})))
-            with patch.object(entry, 'ROOT', directory), patch.dict(os.environ,
+            (directory / 'sys_vendor').write_text('Valve\n')
+            (directory / 'product_name').write_text('Jupiter\n')
+            with patch.object(entry, 'ROOT', directory), patch.object(entry, 'DMI_ID', directory), patch.dict(os.environ,
                     {'XDG_DATA_HOME': str(directory / 'state'), 'XDG_CACHE_HOME': str(directory / 'cache')}, clear=True), \
                  patch.object(entry.os, 'chdir'), patch.object(entry.os, 'execvpe', side_effect=LaunchCaptured) as execute, \
                  patch.object(entry.sys, 'argv', ['run.py']):
@@ -36,6 +38,28 @@ class Boundaries(unittest.TestCase):
                 for name in ('TOTK_UNCAPPED', 'TOTK_UNCAPPED_INTERVAL', 'TOTK_REALTIME', 'TOTK_FPS60', 'TOTK_STEAMDECK_UI'):
                     self.assertEqual(env[name], '1', name)
                 self.assertEqual(env['TOTK_UNCAPPED_HZ'], '60')
+                self.assertEqual(env['TOTK_GUEST_WORKER_HANDOFF'], 'auto')
+
+    def test_worker_handoff_preserves_overrides_and_non_deck_hosts(self):
+        entry = module('handoff_launch', 'packaging/run.py')
+        key = 'TOTK_GUEST_WORKER_HANDOFF'
+        cases = (
+            ('Valve', 'Galileo', {}, {key: 'auto'}),
+            ('Valve', 'Jupiter', {key: '0'}, {key: '0'}),
+            ('Valve', 'Jupiter', {key: '1'}, {key: '1'}),
+            ('Valve', 'Other', {}, {}),
+            ('Other', 'Jupiter', {}, {}),
+            (None, None, {}, {}),
+        )
+        for vendor, product, env, expected in cases:
+            with self.subTest(vendor=vendor, product=product, env=env), tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+                dmi = Path(tmp)
+                if vendor is not None:
+                    (dmi / 'sys_vendor').write_text(vendor + '\n')
+                    (dmi / 'product_name').write_text(product + '\n')
+                with patch.object(entry, 'DMI_ID', dmi):
+                    entry.apply_deck_handoff_default(env)
+                self.assertEqual(env, expected)
 
     def test_launcher_rejects_the_other_game_profile(self):
         entry = module('profile_launch', 'packaging/run.py')
