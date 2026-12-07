@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
+DMI_ID = Path('/sys/class/dmi/id')
 
 
 def checked_files(manifest, full):
@@ -119,6 +120,19 @@ def backup_saves(source, destination):
             shutil.rmtree(stage)
 
 
+def apply_deck_handoff_default(env):
+    if 'TOTK_GUEST_WORKER_HANDOFF' in env:
+        return
+    try:
+        if (DMI_ID / 'sys_vendor').read_text().strip() != 'Valve':
+            return
+        product = (DMI_ID / 'product_name').read_text().strip()
+    except (OSError, UnicodeError):
+        return
+    if product in ('Jupiter', 'Galileo'):
+        env['TOTK_GUEST_WORKER_HANDOFF'] = 'auto'
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--verify', action='store_true', help='Verify all data without starting the game')
@@ -155,6 +169,7 @@ def main():
             TOTK_FPS60='1', TOTK_REALTIME='1', TOTK_UNCAPPED_INTERVAL='1',
             TOTK_STEAMDECK_UI='1').items():
             env.setdefault(key, value)
+        apply_deck_handoff_default(env)
         env['NATIVE_SESSION_FD'] = str(lock.fileno())
         cmd = [sys.executable, str(ROOT / 'motion_session.py'), str(ROOT / 'game.sh')]
         # game.sh receives only package-controlled arguments; game options remain on the ELF command line.

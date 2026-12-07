@@ -44,15 +44,18 @@ class GuestWorkerHandoff(unittest.TestCase):
                     PATCHES[pc](BackEdge(0xd503201f), pc)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux host runtime')
-    def test_default_and_enabled_worker_handoff(self):
+    def test_fixed_and_live_30_fps_worker_handoff(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as scratch:
             output = Path(scratch) / 'worker-handoff'
             subprocess.run([
                 'clang', '-std=gnu17', '-O1', '-ffunction-sections', '-fdata-sections', '-pthread',
                 str(ROOT / 'tests' / 'guest_worker_handoff_test.c'), '-Wl,--gc-sections', '-o', str(output),
             ], check=True, timeout=30)
-            for args in ([output, 'off'], [output]):
-                subprocess.run(args, check=True, timeout=10)
+            for mode, fps, enabled in (('', 30, False), ('0', 30, False), ('1', 60, True),
+                                       ('auto', 30, True), ('auto', 40, False),
+                                       ('auto', 60, False), ('auto', -1, False)):
+                with self.subTest(mode=mode, fps=fps):
+                    subprocess.run([output, mode, str(fps), str(int(enabled))], check=True, timeout=10)
 
 
 if __name__ == '__main__':

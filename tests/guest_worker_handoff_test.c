@@ -24,6 +24,9 @@ static thr_t foreground = {
 };
 static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
 static int started;
+static int fps_limit;
+
+int nd_control_fps_limit(void) { return fps_limit; }
 
 static void *wait_on_core(void *unused) {
     (void)unused;
@@ -39,15 +42,26 @@ static void *wait_on_core(void *unused) {
 }
 
 int main(int argc, char **argv) {
-    (void)argv;
-    const int enabled = argc == 1;
-    assert(setenv("TOTK_GUEST_WORKER_HANDOFF", enabled ? "1" : "0", 1) == 0);
+    assert(argc == 4);
+    const char *mode = argv[1];
+    const int initial_fps = atoi(argv[2]);
+    const int enabled = atoi(argv[3]);
+    fps_limit = initial_fps;
+    if (*mode) assert(setenv("TOTK_GUEST_WORKER_HANDOFF", mode, 1) == 0);
+    else assert(unsetenv("TOTK_GUEST_WORKER_HANDOFF") == 0);
     t_self = &background;
     g_core_owner[2] = &background;
     background.preempt = 1;
     runtime_guest_worker_handoff();
     assert(background.preempt == !enabled && runtime_guest_worker_handoff_count() == 0);
     assert(background.cur_core == 2 && g_core_owner[2] == &background);
+    if (!strcmp(mode, "auto")) {
+        fps_limit = initial_fps == 30 ? 60 : 30;
+        background.preempt = 1;
+        runtime_guest_worker_handoff();
+        assert(background.preempt == enabled && runtime_guest_worker_handoff_count() == 0);
+        fps_limit = initial_fps;
+    }
     if (!enabled) return 0;
 
     pthread_t waiter;
