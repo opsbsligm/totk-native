@@ -22,9 +22,10 @@ class UniformCaptureTest(unittest.TestCase):
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 typedef struct { uint64_t lo, hi, dev; _Atomic uint64_t drop_at; } urng;
-typedef struct { uint64_t lo, hi, fence; } pend_t;
+typedef struct { uint64_t lo, hi, fence; uint8_t *data; } pend_t;
 static urng ranges[64];
 static pend_t writes[96];
 static urng *g_u = ranges;
@@ -67,10 +68,10 @@ int main(void) {
     ranges[0] = (urng){10, 20, 0, 0};
     ranges[1] = (urng){30, 40, 0, 0};
     ranges[2] = (urng){40, 50, 0, 0};
-    writes[0] = (pend_t){20, 30, 3};        // touches both edges without overlapping
-    writes[1] = (pend_t){15, 45, 2};        // already retired when captured
-    writes[2] = (pend_t){33, 47, 4};        // overlaps two ranges
-    writes[3] = (pend_t){31, 50, 5};        // repeated overlap increments only once
+    writes[0] = (pend_t){20, 30, 3, NULL};        // touches both edges without overlapping
+    writes[1] = (pend_t){15, 45, 2, NULL};        // already retired when captured
+    writes[2] = (pend_t){33, 47, 4, NULL};        // overlaps two ranges
+    writes[3] = (pend_t){31, 50, 5, NULL};        // repeated overlap increments only once
     g_npend = 4;
     check(3, 2);
     check(0, 2);
@@ -89,7 +90,7 @@ int main(void) {
         g_npend = (int)(random_word() % 97);
         for (int i = 0; i < g_npend; i++) {
             uint64_t start = random_word() % (end + 32);
-            writes[i] = (pend_t){start, start + random_word() % 64, random_word() % 20};
+            writes[i] = (pend_t){start, start + random_word() % 64, random_word() % 20, NULL};
         }
         check(count, random_word() % 20);
     }
