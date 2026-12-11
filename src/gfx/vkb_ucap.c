@@ -163,6 +163,7 @@ static arena_t g_arena[VKB_SLOTS];
 static vkb_cnt g_hits, g_versions, g_ver_hits, g_hazards;
 static uint64_t g_drops, g_kept;
 static _Atomic uint64_t g_ugen;   // submissions snapshotted (keys the readers' version caches)
+static _Atomic int g_ninl;
 // GPU writes of submissions recorded so far (inline updates, copies, stores), kept until the GPU has completed them: a
 // capture taken before that holds the bytes from before the write, so ranges such a write overlaps read memory (the GPU
 // timeline) instead of the copy. An inline update's bytes are known: it is applied to the capture instead (data: its
@@ -281,7 +282,6 @@ static int dropped(const urng *u) { return atomic_load_explicit(&u->drop_at, mem
 enum { INLINE_MAX = 1 << 16 };
 typedef struct { uint64_t seq, addr, n; const uint8_t *data; int prev; } inl_t;   // prev: the range's older kept update
 static inl_t *g_inl;
-static _Atomic int g_ninl;
 static int inl_add(uint64_t addr, uint64_t n, const uint8_t *data, int prev) {   // its index, -1 when the list is full
     if (!g_inl && !(g_inl = malloc(sizeof *g_inl * INLINE_MAX))) die("inline uniform updates");
     int k = atomic_load_explicit(&g_ninl, memory_order_relaxed);
