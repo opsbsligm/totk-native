@@ -33,8 +33,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         {
             foreach (AstOperand local in function.Locals)
             {
-                SpvInstruction localPointerType = context.TypePointer(StorageClass.Function, context.GetType(local.VarType));
-                SpvInstruction spvLocal = context.Variable(localPointerType, StorageClass.Function);
+                SpvInstruction localType = context.GetType(local.VarType);
+                SpvInstruction localPointerType = context.TypePointer(StorageClass.Function, localType);
+
+                // 闪烁候选 (upstream kuraeow/ultratears 0011, MIT): a register read on a path where it was not
+                // written is 0 on the Maxwell/NVIDIA driver, not an undefined value the host driver folds as it
+                // likes. Such a shader computed something else on the Deck (RADV), so local variables start at 0.
+                SpvInstruction spvLocal = context.Variable(localPointerType, StorageClass.Function, context.ConstantNull(localType));
 
                 context.AddLocalVariable(spvLocal);
                 context.DeclareLocal(local, spvLocal);
@@ -473,10 +478,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             context.Decorate(perVertexStructType, Decoration.Block);
 
-            if (context.HostCapabilities.ReducedPrecision)
-            {
-                context.MemberDecorate(perVertexStructType, 0, Decoration.Invariant);
-            }
+            // 闪烁候选 (upstream kuraeow/ultratears 0009, totk-pc-recomp MIT): Maxwell computes a position
+            // identically in every shader that runs the same code (a depth pre-pass drawn again with EQUAL), so
+            // the position is invariant in every VS, not only when the job sets reduced precision. Our build
+            // path never sets that flag, so without this the pre-pass and the colour pass may emit positions
+            // that differ by a fraction of a step and fail their own EQUAL compare for one frame.
+            context.MemberDecorate(perVertexStructType, 0, Decoration.Invariant);
 
             context.MemberDecorate(perVertexStructType, 0, Decoration.BuiltIn, (LiteralInteger)BuiltIn.Position);
             context.MemberDecorate(perVertexStructType, 1, Decoration.BuiltIn, (LiteralInteger)BuiltIn.PointSize);
@@ -574,7 +581,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.Decorate(spvVar, Decoration.Patch);
                 }
 
-                if (context.HostCapabilities.ReducedPrecision && ioVariable == IoVariable.Position)
+                if (ioVariable == IoVariable.Position)
                 {
                     context.Decorate(spvVar, Decoration.Invariant);
                 }
