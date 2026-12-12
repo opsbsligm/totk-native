@@ -54,3 +54,23 @@ int nd_shader_warm_cancel_requested(void) {
 void nd_shader_warm_finish(void) {
     atomic_store(&g_state, nd_shader_warm_cancel_requested() ? ND_SHADER_WARM_CANCELLED : ND_SHADER_WARM_DONE);
 }
+
+int nd_shader_warm_can_compact(void) {
+    if (nd_shader_warm_state() != ND_SHADER_WARM_DONE) return 0;
+    unsigned long long total = atomic_load_explicit(&g_total, memory_order_relaxed);
+    return total && nd_shader_warm_done() == total;
+}
+
+long nd_shader_warm_delay_ns(nd_shader_warm_pacer *p, uint64_t draws, uint64_t now) {
+    // This is a burst detector, not a frame counter. Don't charge an idle gap or a
+    // run of cache hits to the next miss. Retain a burst across a few frame gaps.
+    if (now < p->sample_ns || draws < p->draws) {
+        p->busy_ns = 0;
+    } else if (p->sample_ns && now - p->sample_ns <= 50000000 && draws - p->draws > 2000) {
+        p->busy_ns = now;
+    }
+    p->draws = draws;
+    p->sample_ns = now;
+    // One bounded yield per miss. Even continuous gameplay allows progress.
+    return p->busy_ns && now - p->busy_ns < 100000000 ? 16000000L : 0;
+}

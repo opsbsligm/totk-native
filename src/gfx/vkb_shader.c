@@ -20,6 +20,7 @@
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
 #endif   // after windows.h (its types)
 #include <stdatomic.h>
 #include <stdio.h>
@@ -693,6 +694,12 @@ static int stage_of(const char *json) {   // "stage": "vs" / "ps" / "cs" -> NVN 
 static void ahead_pack(void) {
     uint64_t t0 = runtime_now_ns();
     size_t n = vkb_shpack_count();
+#ifdef __linux__
+    const char *pace = getenv("TOTK_SHADER_AHEAD_PACE");
+    const int paced = pace && !strcmp(pace, "1");
+    nd_shader_warm_pacer pacer = {0};
+    uint64_t yields = 0;
+#endif
     nd_shader_warm_begin(n);
     for (size_t i = 0; i < n; i++) {
         if (nd_shader_warm_cancel_requested()) break;   // the rest is compiled when the game asks, or on the next boot
@@ -705,6 +712,26 @@ static void ahead_pack(void) {
         // Every shader the pass counted is one step, whether it compiled, was already cached, or had no translation.
         if (vkb_shbin_has(key, &v0)) atomic_fetch_add(&g_ahead_done, 1);
         else {
+#ifdef __linux__
+            // Only the speculative worker yields, outside all cache locks. The game
+            // can fill this miss while we sleep, or the player can stop the pass.
+            if (paced) {
+                uint64_t passes, draws;
+                mtl_stats(&passes, &draws);
+                long delay = nd_shader_warm_delay_ns(&pacer, draws, runtime_now_ns());
+                if (delay) {
+                    struct timespec ts = {.tv_nsec = delay};
+                    nanosleep(&ts, NULL);
+                    if (++yields == 1) VLOG("shader warm-up: first paced miss after %zu entries", i);
+                    if (nd_shader_warm_cancel_requested()) break;
+                    if (vkb_shbin_has(key, &v0)) {
+                        atomic_fetch_add(&g_ahead_done, 1);
+                        nd_shader_warm_step();
+                        continue;
+                    }
+                }
+            }
+#endif
             char *j;
             uint32_t *raw;
             size_t nraw;
@@ -732,7 +759,10 @@ static void ahead_pack(void) {
     nd_shader_warm_finish();
     VLOG("shaders compiled ahead: %llu new of %llu, %.0f s", (unsigned long long)g_ahead_made, (unsigned long long)g_ahead_total,
          (runtime_now_ns() - t0) / 1e9);
-    vkb_shbin_compact();
+#ifdef __linux__
+    if (paced) VLOG("shader warm-up paced: %llu yields", (unsigned long long)yields);
+#endif
+    if (nd_shader_warm_can_compact()) vkb_shbin_compact();
 }
 static void *ahead_thread(void *unused) {
     (void)unused;
@@ -831,7 +861,7 @@ static void *ahead_thread(void *unused) {
     nd_shader_warm_finish();
     VLOG("shaders compiled ahead: %llu new of %llu, %.0f s", (unsigned long long)g_ahead_made, (unsigned long long)g_ahead_total,
          (runtime_now_ns() - t0) / 1e9);
-    vkb_shbin_compact();
+    if (nd_shader_warm_can_compact()) vkb_shbin_compact();
     return NULL;
 }
 static void ahead_start(void) {
