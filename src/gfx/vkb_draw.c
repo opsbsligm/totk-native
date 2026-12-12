@@ -970,6 +970,8 @@ static void mirrors_prepare(const vkb_shader *sh, int stage) {
             uint64_t addr, size;
             if (sh->sbuf[i].write != w) continue;
             sbuf_range(sh, stage, i, &addr, &size);
+            // Storage bindings can read or modify the pool directly, bypassing the uniform version.
+            if (addr && size && vkb_ub_deferred(addr, size)) vkb_pass_end_r(PE_UPDATE);
             vkb_pool_use(addr, size, w);
             if (w && addr && size) vkb_ucap_drop(addr, size);   // a store: copied uniforms there are stale from now on
         }
@@ -1029,8 +1031,15 @@ static void mirrors_prepare(const vkb_shader *sh, int stage) {
 }
 // Vertex and index buffers of a draw that straddle a mirror (outside a pass when it records).
 static void mirrors_prepare_fixed(int indexed, const p_draw_idx *di) {
-    for (uint32_t s = 0; s < 16; s++) vkb_pool_use(S.vbuf[s].address, S.vbuf[s].size, 0);
-    if (indexed && di->ibuf) vkb_pool_use(di->ibuf, (uint64_t)di->count * (di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4), 0);
+    for (uint32_t s = 0; s < 16; s++) {
+        if (S.vbuf[s].address && vkb_ub_deferred(S.vbuf[s].address, S.vbuf[s].size)) vkb_pass_end_r(PE_UPDATE);
+        vkb_pool_use(S.vbuf[s].address, S.vbuf[s].size, 0);
+    }
+    if (indexed && di->ibuf) {
+        uint64_t n = (uint64_t)di->count * (di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4);
+        if (vkb_ub_deferred(di->ibuf, n)) vkb_pass_end_r(PE_UPDATE);
+        vkb_pool_use(di->ibuf, n, 0);
+    }
     for (uint32_t s = 0; s < 16; s++)
         if (S.vbuf[s].address && S.vbuf[s].size && mirrors_straddle(S.vbuf[s].address, S.vbuf[s].size)) {
             vkb_pass_end_r(PE_MIRROR); vkb_mirrors_evict(S.vbuf[s].address, S.vbuf[s].size);
@@ -1038,6 +1047,22 @@ static void mirrors_prepare_fixed(int indexed, const p_draw_idx *di) {
     if (indexed && di->ibuf) {
         uint64_t n = (uint64_t)di->count * (di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4);
         if (mirrors_straddle(di->ibuf, n)) { vkb_pass_end_r(PE_MIRROR); vkb_mirrors_evict(di->ibuf, n); }
+    }
+}
+
+// After both stages have invalidated any stored ranges, flush before a binding falls back to the pool.
+static void prepare_uniform_reads(const vkb_shader *sh, int stage) {
+    for (int slot = 3; slot < VKB_NCBUF; slot++) {
+        if (!(sh->cbuf_mask & (1u << slot))) continue;
+        const p_bind_buf *u = &S.ubo[stage][slot - 3];
+        uint64_t size = u->size > 65536 ? 65536 : u->size;
+        if (!u->addr || !vkb_ub_deferred(u->addr, size)) continue;
+        VkBuffer buf;
+        VkDeviceSize off;
+        if (!vkb_ucap_range(u->addr, size, &buf, &off) || off % vkc.props.limits.minUniformBufferOffsetAlignment) {
+            vkb_pass_end_r(PE_UPDATE);
+            return;
+        }
     }
 }
 
@@ -2034,6 +2059,10 @@ static void vkb_draw_impl(const uint8_t *a, int indexed) {
     mirrors_prepare(vs, 0);   // written storage buffers: device-local copies for the submission
     if (fs) mirrors_prepare(fs, 1);
     mirrors_prepare_fixed(indexed, di);
+    if (vkb_ub_pending()) {
+        prepare_uniform_reads(vs, 0);
+        if (fs) prepare_uniform_reads(fs, 1);
+    }
     VkExtent2D bare = {0, 0};   // a draw without targets covers its viewport
     if (S.nvp && S.vp[0][2] > 0 && S.vp[0][3] > 0)
         bare = (VkExtent2D){(uint32_t)ceilf(S.vp[0][0] + S.vp[0][2]), (uint32_t)ceilf(S.vp[0][1] + S.vp[0][3])};

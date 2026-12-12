@@ -7,8 +7,8 @@
 // drawn in front of the camera from the same race).
 // So the uniform ranges a submission binds are copied in the submit call (game thread, mtl_sub_capture_ubos), uploaded
 // at the start of its replay into device memory of the submission's slot (mtl_sub_snapshot_ubos_cap), and bindings of
-// those ranges read the copy (vkb_ucap_range). A GPU write to a copied range during the submission (inline uniform update,
-// buffer copy, texture-to-buffer copy, storage buffer store) drops that copy from then on: later readers see the GPU's
+// those ranges read the copy (vkb_ucap_range). An inline update creates a new version where possible. Other GPU writes
+// (buffer copy, texture-to-buffer copy, storage buffer store) drop that copy from then on: later readers see the GPU's
 // result in memory, as MacNativeGames does. TOTK_UBO_SNAPSHOT=0 reads live memory as before (A/B).
 // "From then on" is the position of the command in the submission (vkb_seq): with several recording threads the walk of
 // the submission (vkb_mt.c) drops in order and the threads only look, each at its own position.
@@ -190,18 +190,27 @@ static int first_range_after(uint64_t address, int count) {
     return lo;
 }
 
-// Only writes that had not retired at capture time can make the copied bytes stale. Both range endpoints are sorted,
-// so visit the ranges touched by each write instead of scanning the writes for every range.
-static void drop_pending_ranges(int count, uint64_t capture_fence) {
+// A completed write is already reflected in the capture (and may have been superseded by the CPU).
+// Keep the other writes in submission order. Unknown writes invalidate the entire overlapping range.
+static void reconcile_pending(int count, uint64_t capture_fence, uint8_t *bytes, const size_t *offsets) {
+    int live = 0;
     for (int i = 0; i < g_npend; i++) {
         const pend_t *p = &g_pend[i];
         if (p->fence <= capture_fence) { free(p->data); continue; }
         for (int j = first_range_after(p->lo, count); j < count && g_u[j].lo < p->hi; j++) {
             if (atomic_load_explicit(&g_u[j].drop_at, memory_order_relaxed) == 0) continue;
+            if (p->data && bytes) {
+                uint64_t lo = p->lo > g_u[j].lo ? p->lo : g_u[j].lo;
+                uint64_t hi = p->hi < g_u[j].hi ? p->hi : g_u[j].hi;
+                memcpy(bytes + offsets[j] + (lo - g_u[j].lo), p->data + (lo - p->lo), (size_t)(hi - lo));
+                continue;
+            }
             atomic_store_explicit(&g_u[j].drop_at, 0, memory_order_relaxed);
             g_drops++;
         }
+        g_pend[live++] = *p;
     }
+    g_npend = live;
 }
 
 static int arena_get(int slot, VkDeviceSize need) {
@@ -239,7 +248,10 @@ void mtl_sub_snapshot_ubos_cap(const uint64_t *h, int n, void *capv) {   // repl
     atomic_store_explicit(&g_ninl, 0, memory_order_release);   // a new submission: its own inline updates
     if (!c) return;
     g_cur = c;
-    if (!c->n || vkb_slot() < 0) return;
+    if (!c->n || vkb_slot() < 0) {
+        reconcile_pending(0, c->done, NULL, NULL);
+        return;
+    }
     atomic_fetch_add_explicit(&g_ugen, 1, memory_order_release);
     if (g_capu < c->n) { g_capu = c->n; if (!(g_u = realloc(g_u, sizeof *g_u * (size_t)g_capu))) die("uniform copy table"); }
     VkDeviceSize at = 0;   // each range keeps its address's position within 256 bytes: bindings stay aligned as in the pool
@@ -248,17 +260,7 @@ void mtl_sub_snapshot_ubos_cap(const uint64_t *h, int n, void *capv) {   // repl
         g_u[i] = (urng){c->r[i].lo, c->r[i].hi, at, UINT64_MAX, -1};
         at += c->r[i].hi - c->r[i].lo;
     }
-    // In order: an inline update overlays its bytes on the ranges not dropped by an earlier write.
-    for (int j = 0; j < g_npend; j++) {
-        const pend_t *w = &g_pend[j];
-        if (!w->data || !keep_on()) continue;
-        for (int i = first_range_after(w->lo, c->n); i < c->n && g_u[i].lo < w->hi; i++) {
-            if (atomic_load_explicit(&g_u[i].drop_at, memory_order_relaxed) == 0) continue;
-            uint64_t a = w->lo > g_u[i].lo ? w->lo : g_u[i].lo, b = w->hi < g_u[i].hi ? w->hi : g_u[i].hi;
-            memcpy(c->bytes + c->off[i] + (a - g_u[i].lo), w->data + (a - w->lo), (size_t)(b - a));
-        }
-    }
-    drop_pending_ranges(c->n, c->done);
+    reconcile_pending(c->n, c->done, keep_on() ? c->bytes : NULL, c->off);
     int slot = vkb_slot();
     if (!arena_get(slot, at)) return;
     VkBuffer rb;
@@ -281,22 +283,16 @@ static int dropped(const urng *u) { return atomic_load_explicit(&u->drop_at, mem
 // one thread) before any reader at a later position runs; a fixed array, so readers on other threads never see it move.
 enum { INLINE_MAX = 1 << 16 };
 typedef struct { uint64_t seq, addr, n; const uint8_t *data; int prev; } inl_t;   // prev: the range's older kept update
-static inl_t *g_inl;
+static inl_t g_inl[INLINE_MAX];   // fixed storage: even first-use CPU readers never allocate or replace the table
 static int inl_add(uint64_t addr, uint64_t n, const uint8_t *data, int prev) {   // its index, -1 when the list is full
-    if (!g_inl && !(g_inl = malloc(sizeof *g_inl * INLINE_MAX))) die("inline uniform updates");
     int k = atomic_load_explicit(&g_ninl, memory_order_relaxed);
     if (k == INLINE_MAX) { static int said; if (!said++) VLOG("[temporary] more than %d inline uniform updates in a submission: later ones not seen by CPU reads", INLINE_MAX); return -1; }
     g_inl[k] = (inl_t){vkb_seq(), addr, n, data, prev};
     atomic_store_explicit(&g_ninl, k + 1, memory_order_release);
     return k;
 }
-void vkb_ucap_inline(uint64_t addr, uint64_t n, const uint8_t *data) {
-    if (vkb_mt_recording()) return;   // the walk of the submission logged it already (as vkb_ucap_drop)
-    inl_add(addr, n, data, -1);
-}
 static void inline_overlay(uint64_t addr, uint8_t *out, size_t n) {   // the updates before this position, newest last
     int cnt = atomic_load_explicit(&g_ninl, memory_order_acquire);
-    if (!g_inl && !(g_inl = malloc(sizeof *g_inl * INLINE_MAX))) die("inline uniform updates");
     uint64_t at = vkb_seq();
     int lo = 0, hi = cnt;   // the first update at or after this position
     while (lo < hi) { int m = (lo + hi) / 2; if (g_inl[m].seq < at) lo = m + 1; else hi = m; }
@@ -326,6 +322,8 @@ static int keep_on(void) {
 static int keep_range(uint64_t addr, uint64_t n) {   // the range of the copy that takes this update at this position, or -1
     if (!keep_on() || !g_nu || g_uslot != vkb_slot() || (addr & 3) || (n & 3)) return -1;
     int i = first_range_after(addr, g_nu);
+    // A binding split at the merge limit can overlap two ranges. A version of just one would leave the other stale.
+    if (i + 1 < g_nu && g_u[i + 1].lo < addr + n) return -1;
     return i < g_nu && addr >= g_u[i].lo && addr + n <= g_u[i].hi && !dropped(&g_u[i]) ? i : -1;
 }
 int vkb_ucap_update(uint64_t addr, uint64_t n, const uint8_t *data) {
@@ -338,8 +336,8 @@ int vkb_ucap_update(uint64_t addr, uint64_t n, const uint8_t *data) {
         uint64_t at = vkb_seq();
         for (int j = first_range_after(addr, g_nu); j < g_nu && g_u[j].lo < addr + n; j++)
             if (atomic_load(&g_u[j].drop_at) > at) { atomic_store_explicit(&g_u[j].drop_at, at, memory_order_release); g_drops++; }
-        if (vkb_ucap_on()) pend_add(addr, addr + n, data);
-        vkb_ucap_inline(addr, n, data);
+        if (vkb_ucap_on()) pend_add(addr, addr + n, keep_on() && !(addr & 3) && !(n & 3) ? data : NULL);
+        if (i < 0) inl_add(addr, n, data, -1);
         return 0;
     }
     atomic_store_explicit(&g_u[i].last, k, memory_order_release);
