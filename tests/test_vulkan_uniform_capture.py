@@ -50,9 +50,54 @@ static void expect(uint64_t at, const char *want) {
     const uint8_t *bytes = buf ? ring[(uintptr_t)buf - 1] : g_ubytes;
     assert(!memcmp(bytes + offset, want, sizeof cpu));
 }
-int main(void) {
+int main(int argc, char **argv) {
     unsetenv("TOTK_UBO_SNAPSHOT");
     unsetenv("TOTK_VK_UB_KEEP");
+    _Alignas(16) uint8_t live[] = "abcdefgh";
+    uint8_t readback[8];
+    uint64_t base = (uintptr_t)live;
+    seq = 10;
+    int enabled = argc == 1;
+    if (!enabled) setenv(argv[1], "0", 1);
+    assert(!vkb_ucap_update(base, 8, (const uint8_t *)"12345678"));
+    seq = 11;
+    vkb_ucap_read(base, readback, 8);
+    if (!enabled) {
+        assert(!memcmp(readback, "abcdefgh", 8));
+        assert(!g_ninl);
+    } else {
+        assert(!memcmp(readback, "12345678", 8));
+        // A later GPU store makes only its own bytes unknown. An older inline
+        // update must not hide them, even when workers read out of order.
+        vkb_ucap_drop(base + 2, 4);
+        seq = 12;
+        vkb_ucap_read(base, readback, 8);
+        assert(!memcmp(readback, "12cdef78", 8));
+        assert(!vkb_ucap_update(base, 4, (const uint8_t *)"ABCD"));
+        seq = 13;
+        vkb_ucap_read(base, readback, 8);
+        assert(!memcmp(readback, "ABCDef78", 8));
+        seq = 11;
+        vkb_ucap_read(base, readback, 8);
+        assert(!memcmp(readback, "12345678", 8));
+    }
+    reconcile_pending(0, 8, NULL, NULL);
+    free(g_pend);
+    g_pend = NULL; g_cappend = 0;
+    if (!enabled) return 0;
+    // The first omitted entry must stop old values leaking into later CPU reads.
+    seq = 14;
+    while (g_ninl < INLINE_MAX)
+        assert(inl_add(base + 8, 1, NULL, -1) >= 0);
+    assert(inl_add(base, 8, NULL, -1) == -1);
+    seq = 15;
+    vkb_ucap_read(base, readback, 8);
+    assert(!memcmp(readback, "abcdefgh", 8));
+    seq = 13;
+    vkb_ucap_read(base, readback, 8);
+    assert(!memcmp(readback, "ABCDef78", 8));
+    g_ninl = 0;
+    g_inl_overflow = UINT64_MAX;
     urng ranges[] = {{256, 264, 0, UINT64_MAX, -1}, {260, 272, 0, UINT64_MAX, -1}};
     size_t offset = 0;
     g_u = ranges; g_nu = 1; g_uslot = 0;
@@ -93,7 +138,9 @@ int main(void) {
                             '-ffunction-sections', '-fdata-sections', *includes, *flags,
                             str(source), '-Wl,--gc-sections', '-pthread', '-o', str(binary)],
                            check=True, timeout=30)
-            subprocess.run([str(binary)], check=True, timeout=5)
+            for switch in (None, 'TOTK_VK_UB_KEEP', 'TOTK_UBO_SNAPSHOT'):
+                with self.subTest(disabled=switch):
+                    subprocess.run([str(binary)] + ([switch] if switch else []), check=True, timeout=5)
 
     def test_pending_writes_match_the_overlap_rule(self):
         compiler = os.environ.get('CC', 'cc')
