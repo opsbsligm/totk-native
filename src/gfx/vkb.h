@@ -154,11 +154,16 @@ uint64_t mtl_done(void);   // backend_vk.c: the last submission the GPU complete
 int vkb_ucap_range(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);   // the copy of a bound uniform range
 void vkb_ucap_read(uint64_t addr, void *out, size_t n);   // CPU read of uniform memory, from the copy where there is one
 void vkb_ucap_drop(uint64_t addr, uint64_t len);
-int vkb_ucap_why(uint64_t addr, uint64_t size);          // a GPU write: copies it overlaps are no longer used
+int vkb_ucap_why(uint64_t addr, uint64_t size);          // zero if the range is still captured
 // caps/bytes/ns: captures taken, bytes copied, total ns on the game thread. walk_ns: the command walk of the ranges,
 // copy_ns: the copies themselves, ranges: ranges captured. Development: the per-frame log line.
 void vkb_ucap_stats(uint64_t *caps, uint64_t *bytes, uint64_t *ns, uint64_t *hits, uint64_t *drops,
                     uint64_t *walk_ns, uint64_t *copy_ns, uint64_t *ranges);
+int vkb_ucap_update(uint64_t addr, uint64_t n, const uint8_t *data);   // an inline uniform update: 1 when the copy keeps it
+void vkb_ucap_hazard(void);   // a reader of memory a kept update has not reached yet (counted)
+int vkb_ub_deferred(uint64_t addr, uint64_t size);   // backend_vk.c: a kept update of this pass overlaps (not yet in memory)
+int vkb_ub_pending(void);
+void vkb_ucap_keep_stats(uint64_t *kept, uint64_t *versions, uint64_t *ver_hits, uint64_t *hazards);
 
 // ---- vkb_bc7.c: ASTC textures as BC7, from a cache by the contents of the ASTC blocks
 typedef struct { uint64_t a, b; } vkb_bc7_key;

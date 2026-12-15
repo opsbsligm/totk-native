@@ -30,8 +30,10 @@ class PresentCaps(unittest.TestCase):
         prefix = r'''
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "gfx/nvn/totk_mfx_mode.h"
 typedef struct { int interval; } win_t;
+static uint64_t g_frame;
 static int g_uncapped=1, g_paced_hz=60, g_hz=60, g_display_mode;
 static int selected=60, interpolation, deterministic, interval_on=1;
 int mfx_enabled(void) { return interpolation; }
