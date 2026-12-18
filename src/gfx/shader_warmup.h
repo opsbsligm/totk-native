@@ -8,6 +8,7 @@
    whose total is not known yet (the folder form has no count of its own until it is scanned) reports -1 rather than
    claiming to be finished, which is what an under-counted total used to read as. */
 #pragma once
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,6 +36,14 @@ void nd_shader_warm_cancel(void);
 int nd_shader_warm_cancel_requested(void);
 // The pass ended: cancelled when it was asked to stop, otherwise complete.
 void nd_shader_warm_finish(void);
+// An interrupted scan has not marked every valid binary yet.
+int nd_shader_warm_can_compact(void);
+
+// Private to the packed-shader worker. Sample published draw totals only on misses.
+typedef struct {
+    uint64_t draws, sample_ns, busy_ns;
+} nd_shader_warm_pacer;
+long nd_shader_warm_delay_ns(nd_shader_warm_pacer *p, uint64_t draws, uint64_t now);
 
 #ifdef __cplusplus
 }
