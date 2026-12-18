@@ -75,6 +75,7 @@ id_rsa*
 *pat-secret*
 
 # Private test evidence stays outside source; block accidental local captures.
+present-trace.tsv
 /test-output/
 /screenshots/
 /recordings/

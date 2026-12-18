@@ -15,5 +15,6 @@ int nd_probe_enable(VkFormat format, VkImageUsageFlags supported, VkExtent2D ext
 int nd_probe_record(VkCommandBuffer cb, VkImage image, unsigned slot, uint64_t frame, int lum_sample,
                     VkRect2D source, VkRect2D shown);
 // Call after the submission fence signals. queued indicates that WSI accepted the image.
-void nd_probe_finish(unsigned slot, int fsr, int queued);
+// call is the independent WSI invocation serial (zero if tracing is off), not a game ticket.
+void nd_probe_finish(unsigned slot, int fsr, int queued, uint64_t call);
 void nd_probe_reset(void);

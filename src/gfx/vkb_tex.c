@@ -28,6 +28,7 @@ extern int runtime_menu_confirm_active(void);
 #include "nvn/totk_vpool.h"
 #include "vkb_audit.h"
 #include "vkb_lock.h"
+#include "../vk/present_trace.h"
 #include "cpu_texture_shadow.h"
 
 #define VLOG(...) LOG("[vk] " __VA_ARGS__)
@@ -2768,9 +2769,15 @@ int vkb_tex_lumbox_active(uint64_t present) {
 
 void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im, uint64_t present, uint64_t texture_serial) {
     int bgra = im->format == VK_FORMAT_B8G8R8A8_UNORM || im->format == VK_FORMAT_B8G8R8A8_SRGB;
-    if (!bgra && im->format != VK_FORMAT_R8G8B8A8_UNORM && im->format != VK_FORMAT_R8G8B8A8_SRGB) return;
-    if (im->depth != 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return;
-    if (!lumlog_box_span(im->width, im->height, vkc.props.limits.nonCoherentAtomSize)) return;
+    if ((!bgra && im->format != VK_FORMAT_R8G8B8A8_UNORM && im->format != VK_FORMAT_R8G8B8A8_SRGB) ||
+        im->depth != 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+        ND_TRACE("source-miss\t%" PRIu64 "\tformat", present);
+        return;
+    }
+    if (!lumlog_box_span(im->width, im->height, vkc.props.limits.nonCoherentAtomSize)) {
+        ND_TRACE("source-miss\t%" PRIu64 "\tno-region", present);
+        return;
+    }
 
     lumlog_readback sample = {
         .present = present, .bgra = bgra, .texture_serial = texture_serial, .image_serial = im->serial,
@@ -2804,7 +2811,11 @@ void vkb_tex_lumbox_record(VkCommandBuffer cb, const vkb_image *im, uint64_t pre
         };
         bytes += size;
     }
-    if (!sample.count || !lumlog_init_readback()) return;
+    if (!sample.count || !lumlog_init_readback()) {
+        ND_TRACE("source-miss\t%" PRIu64 "\t%s", present, sample.count ? "staging" : "budget-or-size");
+        return;
+    }
+    if (sample.region[0].index != 0) ND_TRACE("source-miss\t%" PRIu64 "\tfirst-region", present);
 
     int slot = vkb_slot();
     VkDeviceSize offset = (VkDeviceSize)slot * lumlog_box_budget;
@@ -2840,6 +2851,7 @@ void vkb_tex_lumbox_finish(int slot) {
             .size = lumlog_box_budget,
         };
         if (vk.vkInvalidateMappedMemoryRanges(vkc.device, 1, &range) != VK_SUCCESS) {
+            if (sample->region[0].index == 0) ND_TRACE("source-miss\t%" PRIu64 "\tinvalidate", sample->present);
             sample->count = 0;
             return;
         }
@@ -2849,8 +2861,13 @@ void vkb_tex_lumbox_finish(int slot) {
          (unsigned long long)sample->image_serial, sample->width, sample->height, (unsigned)sample->format);
     for (uint32_t i = 0; i < sample->count; i++) {
         const uint32_t *box = sample->region[i].box;
-        lumlog_print_box(sample->region[i].index, sample->present, box,
-                         sample->pixels + sample->region[i].offset, (size_t)box[2] * 4, sample->bgra);
+        const uint8_t *pixels = sample->pixels + sample->region[i].offset;
+        if (nd_trace_on() && sample->region[i].index == 0) {
+            uint64_t sum = nd_trace_rgb(pixels, (size_t)box[2] * 4, box[2], box[3]);
+            nd_trace_write("source\t%" PRIu64 "\t%u\t%u\t%u\t%u\t%" PRIu64,
+                           sample->present, box[0], box[1], box[2], box[3], sum);
+        }
+        lumlog_print_box(sample->region[i].index, sample->present, box, pixels, (size_t)box[2] * 4, sample->bgra);
     }
     sample->count = 0;
 }

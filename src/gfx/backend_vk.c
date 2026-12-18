@@ -23,6 +23,7 @@
 #include "nvn/nvn_obj.h"
 #include "nvn/nvn_mtl.h"
 #include "../vk/present.h"
+#include "../vk/present_trace.h"
 #include "vkb.h"
 #ifdef __linux__
 #include "vkb_image_pool.h"
@@ -2842,6 +2843,7 @@ void vkb_dump_request(void) {
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     (void)period_s;
     uint64_t n = atomic_fetch_add(&g_ticket, 1) + 1;
+    ND_TRACE("ticket\t%" PRIu64 "\t%" PRIu64, n, nd_trace_ns());
     // Replay joins the recording workers before present. Publish cumulative telemetry for the game thread.
     // Each counter is sampled independently, and an asynchronous present may be one or more frames behind.
     uint64_t passes = vkb_cnt_sum(g_n_passes);
@@ -2969,10 +2971,17 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     static int shot_wanted = -1;
     if (shot_wanted < 0) shot_wanted = getenv("TOTK_SHOT") || getenv("TOTK_DUMP");
     vkb_image *im = g_ok == 1 && (vkp_active() || shot_wanted) ? vkb_image_of(t) : NULL;   // headless: only for TOTK_SHOT
-    if (!im) { vkp_frame(); return n; }
+    if (!im) {
+        vkp_frame();
+        ND_TRACE("drop\t%" PRIu64 "\tno-image", n);
+        return n;
+    }
     VkImage out;
     int slot = vkp_out_acquire(im->width, im->height, &out);
-    if (slot < 0) return n;   // the window is behind: this frame is dropped
+    if (slot < 0) {
+        ND_TRACE("drop\t%" PRIu64 "\tno-output-slot", n);
+        return n;
+    }
     mtl_sub_begin();
     VkCommandBuffer cb = vkb_cmd();
     int lum_sample = vkb_tex_lumbox_active(n);

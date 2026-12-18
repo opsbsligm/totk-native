@@ -8,7 +8,16 @@
 #include "fsr.h"
 #include "../host/control_bar.h"
 #include "probe_present.h"
+#include "present_trace.h"
 
+#ifdef __linux__
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <pthread.h>
@@ -41,6 +50,112 @@ static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static uint64_t frames_in;           // under mu
 static _Atomic uint64_t presented;
 static _Atomic int resized;
+
+// Written by the window thread during initialization, then only by the present thread.
+static uint64_t trace_epoch, trace_call;
+
+#ifdef __linux__
+_Atomic int nd_present_trace_active;
+static pthread_once_t trace_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t trace_mu = PTHREAD_MUTEX_INITIALIZER;
+static int trace_fd = -1;
+static size_t trace_bytes;
+enum { TRACE_LIMIT = 8 * 1024 * 1024 };
+
+static uint64_t trace_clock(clockid_t clock) {
+    struct timespec ts;
+    if (clock_gettime(clock, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t nd_trace_ns(void) { return trace_clock(CLOCK_MONOTONIC); }
+
+// Never follow a link or overwrite a previous run. Only the harness's private case directory
+// may receive the sidecar; the switch is a literal boolean, not an arbitrary output path.
+static int trace_create(const char *timing) {
+    if (!timing || timing[0] != '/' || strcmp(strrchr(timing, '/'), "/frame-timing.tsv")) return -1;
+    char *path = strdup(timing + 1);
+    if (!path) return -1;
+    int flags = O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+    int dir = open("/", flags), fd = -1;
+    char *part = path, *slash;
+    while (dir >= 0 && (slash = strchr(part, '/'))) {
+        *slash = 0;
+        if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) goto done;
+        int next = openat(dir, part, flags);
+        close(dir);
+        dir = next;
+        part = slash + 1;
+    }
+    struct stat st;
+    if (dir >= 0 && part != path && !fstat(dir, &st) && st.st_uid == geteuid() && !(st.st_mode & 077))
+        fd = openat(dir, "present-trace.tsv", O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+done:
+    if (dir >= 0) close(dir);
+    free(path);
+    return fd;
+}
+
+static size_t trace_append(int fd, const char *data, size_t len) {
+    size_t done = 0;
+    unsigned interrupted = 0;
+    while (done < len) {
+        ssize_t n = write(fd, data + done, len - done);
+        if (n > 0) done += (size_t)n;
+        else if (n < 0 && errno == EINTR && ++interrupted < 3) continue;
+        else break;
+    }
+    return done;
+}
+
+static void trace_init(void) {
+    const char *enabled = getenv("TOTK_PRESENT_TRACE");
+    if (!enabled || strcmp(enabled, "1")) return;
+    int fd = trace_create(getenv("DM_NVN_TSV"));
+    static const char header[] = "nd-present\t1\tCLOCK_MONOTONIC\tns\n";
+    if (fd <= STDERR_FILENO || trace_append(fd, header, sizeof header - 1) != sizeof header - 1) {
+        if (fd >= 0) close(fd);
+        LOG("present trace unavailable; require a fresh private case");
+        return;
+    }
+    trace_fd = fd;
+    trace_bytes = sizeof header - 1;
+    atomic_store_explicit(&nd_present_trace_active, 1, memory_order_release);
+}
+
+// Process lifetime, like the present thread. No stdio buffering: a stopped run may have no
+// footer. Never take this lock or write to disk while holding the output or Vulkan queue lock.
+void nd_trace_write(const char *format, ...) {
+    int saved = errno, failed = 0;
+    char line[384];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    pthread_mutex_lock(&trace_mu);
+    if (trace_fd >= 0) {
+        static const char stop[] = "\nstop\tincomplete\n";
+        size_t done = 0;
+        if (n > 0 && (size_t)n < sizeof line && trace_bytes + (size_t)n + sizeof stop <= TRACE_LIMIT) {
+            line[n++] = '\n';
+            done = trace_append(trace_fd, line, (size_t)n);
+        }
+        if (done && done == (size_t)n) trace_bytes += done;
+        else {
+            atomic_store_explicit(&nd_present_trace_active, 0, memory_order_release);
+            // Keep the stop marker on its own line even after a partially written row.
+            size_t offset = done ? 0 : 1;
+            trace_append(trace_fd, stop + offset, sizeof stop - 1 - offset);
+            close(trace_fd);
+            trace_fd = -1;
+            failed = 1;
+        }
+    }
+    pthread_mutex_unlock(&trace_mu);
+    if (failed) LOG("present trace incomplete; budget or write failure");
+    errno = saved;
+}
+#endif
 
 // Command buffers and sync objects of the present thread (the device is vk.c's).
 static int create_present_objects(void) {
@@ -76,22 +191,34 @@ static void destroy_swapchain(void) {
     nimages = 0;
 }
 
-// 0: the window has no area now (minimised) — try again later
+// A failed attempt does not advance the swapchain epoch. Keep API failures distinct
+// from zero extent (deferred) and structurally unusable enumeration results.
+static int swap_unavailable(const char *reason, int result) {
+    ND_TRACE("swap-miss\t%" PRIu64 "\t%s\t%d", trace_epoch, reason, result);
+    return 0;
+}
+
+static int swap_check(VkResult result, const char *operation) {
+    return vk_check(result, operation) || swap_unavailable(operation, result);
+}
+
 static int create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
-    if (!vk_check(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkc.gpu, vkc.surface, &caps), "surface capabilities")) return 0;
+    if (!swap_check(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkc.gpu, vkc.surface, &caps), "surface capabilities")) return 0;
     extent = caps.currentExtent;
     if (extent.width == UINT32_MAX) {
         int w, h;
         SDL_GetWindowSizeInPixels(g_window, &w, &h);
         extent = (VkExtent2D){(uint32_t)w, (uint32_t)h};
     }
-    if (!extent.width || !extent.height) return 0;
+    if (!extent.width || !extent.height) return swap_unavailable("zero-extent", 0);
     uint32_t nf = 0;
-    if (!vk_check(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(vkc.gpu, vkc.surface, &nf, NULL), "surface format count") || !nf) return 0;
-    VkSurfaceFormatKHR *fm = calloc(nf ? nf : 1, sizeof *fm);
-    if (!fm) return 0;
-    if (!vk_check(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(vkc.gpu, vkc.surface, &nf, fm), "surface formats") || !nf) { free(fm); return 0; }
+    if (!swap_check(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(vkc.gpu, vkc.surface, &nf, NULL), "surface format count")) return 0;
+    if (!nf) return swap_unavailable("no-formats", 0);
+    VkSurfaceFormatKHR *fm = calloc(nf, sizeof *fm);
+    if (!fm) return swap_unavailable("format-allocation", 0);
+    if (!swap_check(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(vkc.gpu, vkc.surface, &nf, fm), "surface formats")) { free(fm); return 0; }
+    if (!nf) { free(fm); return swap_unavailable("no-formats", 0); }
     VkSurfaceFormatKHR pick = fm[0];
     for (uint32_t i = 0; i < nf; i++)
         if ((fm[i].format == VK_FORMAT_B8G8R8A8_UNORM || fm[i].format == VK_FORMAT_R8G8B8A8_UNORM) &&
@@ -115,20 +242,27 @@ static int create_swapchain(void) {
                       (probe_copy_supported ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = mode, .clipped = VK_TRUE};
-    if (!vk_check(vk.vkCreateSwapchainKHR(vkc.device, &ci, NULL, &swapchain), "vkCreateSwapchainKHR")) return 0;
+    if (!swap_check(vk.vkCreateSwapchainKHR(vkc.device, &ci, NULL, &swapchain), "vkCreateSwapchainKHR")) return 0;
     uint32_t available=0;
-    if(!vk_check(vk.vkGetSwapchainImagesKHR(vkc.device,swapchain,&available,NULL),"swapchain image count") || !available || available>MAX_IMAGES) {destroy_swapchain();return 0;}
-    if(!vk_check(vk.vkGetSwapchainImagesKHR(vkc.device,swapchain,&available,images),"swapchain images") || !available || available>MAX_IMAGES) {destroy_swapchain();return 0;}
+    if (!swap_check(vk.vkGetSwapchainImagesKHR(vkc.device,swapchain,&available,NULL),"swapchain image count")) {destroy_swapchain();return 0;}
+    if (!available || available>MAX_IMAGES) {destroy_swapchain();return swap_unavailable("image-count", 0);}
+    if (!swap_check(vk.vkGetSwapchainImagesKHR(vkc.device,swapchain,&available,images),"swapchain images")) {destroy_swapchain();return 0;}
+    if (!available || available>MAX_IMAGES) {destroy_swapchain();return swap_unavailable("image-count", 0);}
     nimages=available;
     for(uint32_t i=0;i<nimages;i++) {
         VkImageViewCreateInfo view={VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=images[i],
             .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=format,
             .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
-        if(!vk_check(vk.vkCreateImageView(vkc.device,&view,NULL,&views[i]),"control image view")) {destroy_swapchain();return 0;}
+        if(!swap_check(vk.vkCreateImageView(vkc.device,&view,NULL,&views[i]),"control image view")) {destroy_swapchain();return 0;}
     }
     VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < nimages; i++)
-        if(!vk_check(vk.vkCreateSemaphore(vkc.device,&si,NULL,&render_done[i]),"present semaphore")) {destroy_swapchain();return 0;}
+        if(!swap_check(vk.vkCreateSemaphore(vkc.device,&si,NULL,&render_done[i]),"present semaphore")) {destroy_swapchain();return 0;}
+    if (nd_trace_on()) {
+        ++trace_epoch;
+        nd_trace_write("swap\t%" PRIu64 "\t%u\t%u\t%d\t%d\t%d", trace_epoch,
+                       extent.width, extent.height, (int)format, (int)mode, probe_copy_supported);
+    }
     LOG("swapchain %ux%u, %u images, %s", extent.width, extent.height, nimages,
         mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "fifo");
     return 1;
@@ -189,11 +323,14 @@ int vkp_out_acquire(uint32_t w, uint32_t h, VkImage *image) {
     if (pick < 0)   // none free: overwrite the oldest completed pending output that has not been shown
         for (int i = 0; i < OUTS; i++)
             if (g_out[i].state == OUT_PENDING && (pick < 0 || g_out[i].seq < g_out[pick].seq) && output_copy_done(&g_out[i])) pick = i;
+    uint64_t replaced = 0;
     if (pick >= 0) {
+        if (g_out[pick].state == OUT_PENDING) replaced = g_out[pick].game_frame;
         g_out[pick].state = OUT_WRITING;
         g_out[pick].value = 0;
     }
     pthread_mutex_unlock(&mu);
+    if (replaced) ND_TRACE("drop\t%" PRIu64 "\toverwritten", replaced);
     if (pick < 0) return -1;
     out_t *o = &g_out[pick];
     if (o->img && (o->w != w || o->h != h)) {   // free: no present work uses it
@@ -242,27 +379,49 @@ void vkp_out_ready(int slot, VkSemaphore timeline, uint64_t value, const int cro
     o->game_frame = game_frame;
     o->lum_sample = lum_sample;
     if (crop) memcpy(o->crop, crop, sizeof o->crop); else memset(o->crop, 0, sizeof o->crop);
-    for (int i = 0; i < OUTS; i++)   // older pending frames are never shown
-        if (i != slot && g_out[i].state == OUT_PENDING && g_out[i].seq < o->seq) g_out[i].state = OUT_FREE;
+    uint64_t skipped[OUTS], seq = o->seq;
+    int count = 0;
+    for (int i = 0; i < OUTS; i++) {   // older pending frames are never shown
+        if (i != slot && g_out[i].state == OUT_PENDING && g_out[i].seq < seq) {
+            skipped[count++] = g_out[i].game_frame;
+            g_out[i].state = OUT_FREE;
+        }
+    }
     frames_in++;
+    uint64_t ready = nd_trace_on() ? nd_trace_ns() : 0;
     pthread_cond_signal(&cv);
     pthread_mutex_unlock(&mu);
+    // Copy all identifiers under mu. The slot may already have been presented or reused here.
+    if (nd_trace_on()) {
+        nd_trace_write("ready\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%d", game_frame, seq, ready, lum_sample);
+        for (int i = 0; i < count; i++) nd_trace_write("drop\t%" PRIu64 "\tsuperseded", skipped[i]);
+    }
+}
+
+// Only for exits before a WSI call. A fence error after a call is a separate observation.
+static int no_present(const out_t *out, const char *stage, int result) {
+    ND_TRACE("skip\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%s\t%d",
+             out ? out->game_frame : UINT64_C(0), out ? out->seq : UINT64_C(0), trace_epoch, stage, result);
+    return 0;
 }
 
 // One window frame: the newest game frame (out, may be NULL: the cycling colour) fitted with its aspect ratio.
 static int present_one(uint64_t n, unsigned slot, out_t *out) {
     if (atomic_exchange(&resized, 0) || !swapchain) {
-        if (!vk_check(vk.vkWaitForFences(vkc.device, FRAMES, in_flight, VK_TRUE, UINT64_MAX),
-                      "swapchain retirement")) return 0;
+        VkResult retire = vk.vkWaitForFences(vkc.device, FRAMES, in_flight, VK_TRUE, UINT64_MAX);
+        if (!vk_check(retire, "swapchain retirement")) return no_present(out, "swap-retire", retire);
         destroy_swapchain();
-        if (!create_swapchain()) return 0;
+        if (!create_swapchain()) return no_present(out, "no-swapchain", 0);
     }
-    if (!vk_check(vk.vkWaitForFences(vkc.device, 1, &in_flight[slot], VK_TRUE, UINT64_MAX),
-                  "present slot retirement")) return 0;
+    VkResult retire = vk.vkWaitForFences(vkc.device, 1, &in_flight[slot], VK_TRUE, UINT64_MAX);
+    if (!vk_check(retire, "present slot retirement")) return no_present(out, "slot-retire", retire);
     uint32_t idx;
-    VkResult r = vk.vkAcquireNextImageKHR(vkc.device, swapchain, UINT64_MAX, image_ready[slot], VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) { atomic_store(&resized, 1); return 0; }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { vk_check(r, "vkAcquireNextImageKHR"); return 0; }
+    VkResult acquire = vk.vkAcquireNextImageKHR(vkc.device, swapchain, UINT64_MAX, image_ready[slot], VK_NULL_HANDLE, &idx);
+    if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
+        if (acquire == VK_ERROR_OUT_OF_DATE_KHR) atomic_store(&resized, 1);
+        else vk_check(acquire, "vkAcquireNextImageKHR");
+        return no_present(out, "acquire", acquire);
+    }
     vk.vkResetFences(vkc.device, 1, &in_flight[slot]);
     VkCommandBuffer cb = cmd[slot];
     vk.vkResetCommandBuffer(cb, 0);
@@ -319,11 +478,44 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &render_done[idx], .swapchainCount = 1, .pSwapchains = &swapchain,
                            .pImageIndices = &idx};
+    int tracing = nd_trace_on();
+    uint64_t call = 0, begin = 0, end = 0;
     vk_queue_lock();   // the replayer submits on the same queue
     VkResult s = vk.vkQueueSubmit2(vkc.queue, 1, &si, in_flight[slot]);
-    r = s == VK_SUCCESS ? vk.vkQueuePresentKHR(vkc.queue, &pi) : s;
+    VkResult r = s;
+    if (s == VK_SUCCESS) {
+        if (tracing) {
+            call = ++trace_call;
+            begin = nd_trace_ns();
+        }
+        r = vk.vkQueuePresentKHR(vkc.queue, &pi);
+        if (tracing) end = nd_trace_ns();
+    }
     vk_queue_unlock();
-    if (!vk_check(s, "vkQueueSubmit2")) return 0;
+    if (!vk_check(s, "vkQueueSubmit2")) return no_present(out, "submit", s);
+    int queued = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+    if (call) {
+        // These bound the host API call, not the scanout or even the time of acceptance.
+        uint64_t ticket = out ? out->game_frame : 0, seq = out ? out->seq : 0;
+#ifdef __linux__
+        static int anchored;
+        if (ticket && !anchored) {
+            uint64_t before = nd_trace_ns();
+            uint64_t wall = trace_clock(CLOCK_REALTIME);
+            uint64_t after = nd_trace_ns();
+            if (before && wall && after >= before) {
+                nd_trace_write("anchor\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64,
+                               call, ticket, before, wall, after);
+                anchored = 1;
+            } else {
+                nd_trace_write("anchor-miss\t%" PRIu64 "\t%" PRIu64, call, ticket);
+            }
+        }
+#endif
+        nd_trace_write("wsi\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%u\t%d\t%" PRIu64
+                       "\t%" PRIu64 "\t%d\t%d\t%d\t%d", call, trace_epoch, seq, ticket, idx, (int)acquire,
+                       begin, end, (int)r, queued, via_fsr, probed);
+    }
     // The graphics submit can still be reading the output even if queuing the present failed.
     if (out) {
         VkResult complete = vk.vkWaitForFences(vkc.device, 1, &in_flight[slot], VK_TRUE, UINT64_MAX);
@@ -331,11 +523,12 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
             pthread_mutex_lock(&mu);
             out->state = OUT_UNAVAILABLE;
             pthread_mutex_unlock(&mu);
+            ND_TRACE("fence-error\t%" PRIu64 "\t%d", call, (int)complete);
             return 0;
         }
         out->value = 0;   // this submit waited for the producer, and the consumer has now retired too
     }
-    if (probed) nd_probe_finish(slot, via_fsr, r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR);
+    if (probed) nd_probe_finish(slot, via_fsr, queued, call);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) atomic_store(&resized, 1);
     else if (r != VK_SUCCESS) { vk_check(r, "vkQueuePresentKHR"); return 0; }
     atomic_fetch_add(&presented, 1);
@@ -367,6 +560,9 @@ static void *present_thread(void *unused) {
 int vkp_init(SDL_Window *window) {
     g_window = window;
     if (!vk_init(window) || !vkc.surface || !create_present_objects()) return 0;
+#ifdef __linux__
+    pthread_once(&trace_once, trace_init);
+#endif
     if (!create_swapchain()) LOG("window has no area yet; swapchain deferred");
     pthread_t t;
     if (pthread_create(&t, NULL, present_thread, NULL)) { LOG("present thread"); return 0; }

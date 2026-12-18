@@ -30,6 +30,7 @@
 #include "nvn_hmap.h"
 #include "nvn_mtl.h"
 #include "nvn_pace.h"
+#include "../../vk/present_trace.h"
 #include "nvn_diag_range.h"
 #include "../host/front.h"
 #include "nvn_dirty.h"
@@ -2964,9 +2965,15 @@ int (*g_nvn_loadscreen_up)(void);   // 宿主登记：读取画面此刻是否�
 static void present_exec(win_t *o, int idx, double period, const int crop[4], uint64_t frame) {
     gfx_enter();
     { void mtl_shot_at_present(const tex_t *t); if (idx >= 0 && idx < o->ntex && idx < 4) mtl_shot_at_present(CTX(o->tex[idx])); }
-    if (idx >= 0 && idx < o->ntex && idx < 4) o->ticket[idx] = mtl_present(CTX(o->tex[idx]), period, (int *)crop);   // 只入队，立即返回 | enqueue only, return immediately
+    uint64_t ticket = 0;
+    if (idx >= 0 && idx < o->ntex && idx < 4) {
+        ticket = mtl_present(CTX(o->tex[idx]), period, (int *)crop);
+        o->ticket[idx] = ticket;
+    }
     if (frame) mtl_set_frame(frame);
     gfx_leave();
+    // Asynchronous jobs carry the *next* frame. Never sample the advancing front-end counter there.
+    ND_TRACE("map\t%" PRIu64 "\t%" PRIu64 "\t%d", frame ? frame - 1 : g_frame, ticket, frame != 0);
 }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     NVN_BLOCKING();
@@ -3002,6 +3009,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     } else present_exec(o, idx, present_period(o) / 1e9, o->crop, 0);
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
+    ND_TRACE("frame\t%" PRIu64 "\t%" PRIu64 "\t%d", f, (uint64_t)o->presents, idx);
     trow(f, "@present_guest_ticks", o->interval);
     trow(f, "@present_effective_ticks", present_ticks(o));
     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF：录制期 = 除提交外全部已实现函数耗时；提交期 = QueueSubmitCommands | DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
