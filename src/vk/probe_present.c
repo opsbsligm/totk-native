@@ -1,5 +1,6 @@
 #include "probe_present.h"
 #include "probe_stats.h"
+#include "present_trace.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -148,12 +149,20 @@ static void free_staging(void) {
 int nd_probe_record(VkCommandBuffer cb, VkImage image, unsigned slot, uint64_t frame, int lum_sample,
                     VkRect2D source, VkRect2D shown) {
     if (!probe.remaining || probe.unavailable || frame < probe.from || (probe.paired && !lum_sample) ||
-        slot >= ND_PROBE_SLOTS) return 0;
+        slot >= ND_PROBE_SLOTS) {
+        ND_TRACE("probe-skip\t%" PRIu64 "\t%s", frame, !probe.remaining ? "budget" :
+                 probe.unavailable ? "unavailable" : slot >= ND_PROBE_SLOTS ? "slot" : "window");
+        return 0;
+    }
     probe.pending[slot].frame = 0;
-    if (!shown.extent.width || !shown.extent.height) return 0;
+    if (!shown.extent.width || !shown.extent.height) {
+        ND_TRACE("probe-skip\t%" PRIu64 "\tempty", frame);
+        return 0;
+    }
     uint64_t pixels = (uint64_t)shown.extent.width * shown.extent.height;
     if (pixels > probe.capacity / 4) {
         if (!probe.dropped++) LOG("picture %ux%u exceeds readback budget", shown.extent.width, shown.extent.height);
+        ND_TRACE("probe-skip\t%" PRIu64 "\tsize", frame);
         probe.previous.frame = 0;
         return 0;
     }
@@ -161,6 +170,7 @@ int nd_probe_record(VkCommandBuffer cb, VkImage image, unsigned slot, uint64_t f
         free_staging();
         probe.unavailable = 1;
         LOG("cached staging allocation failed; readback disabled for this swapchain");
+        ND_TRACE("probe-skip\t%" PRIu64 "\tstaging", frame);
         return 0;
     }
 
@@ -233,11 +243,60 @@ static void finish_budget(void) {
             probe.stats.measured, probe.dropped, probe.stats.joint_frames);
 }
 
-void nd_probe_finish(unsigned slot, int fsr, int queued) {
+// The trace measures the first configured source box, not a post-hoc selection of grid cells.
+// Reject clipped or fractional edges: silently rounding them would change the region being compared.
+static int map_trace_axis(int offset, uint32_t extent, uint32_t shown, uint32_t *start, uint32_t *size) {
+    if (offset < 0 || !extent || !shown || !*size || *start < (uint32_t)offset) return 0;
+    uint64_t left = *start - (uint32_t)offset, right = left + *size;
+    if (right > extent || left * shown % extent || right * shown % extent) return 0;
+    *start = (uint32_t)(left * shown / extent);
+    *size = (uint32_t)(right * shown / extent) - *start;
+    return 1;
+}
+
+static int trace_box(VkRect2D source, VkExtent2D shown, uint32_t box[4]) {
+    const char *field = getenv("TOTK_LUMBOX");
+    if (!field) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (*field < '0' || *field > '9') return 0;
+        char *end;
+        errno = 0;
+        unsigned long long n = strtoull(field, &end, 10);
+        if (errno || n > UINT32_MAX || (i < 3 ? *end != ':' : (*end && *end != ','))) return 0;
+        box[i] = (uint32_t)n;
+        if (i < 3) field = end + 1;
+    }
+    return map_trace_axis(source.offset.x, source.extent.width, shown.width, &box[0], &box[2]) &&
+           map_trace_axis(source.offset.y, source.extent.height, shown.height, &box[1], &box[3]);
+}
+
+static void trace_probe(const Sample *sample, uint64_t call, uint64_t previous) {
+    VkRect2D crop = sample->source, shown = sample->shown;
+    uint32_t box[4];
+    if (!trace_box(crop, shown.extent, box)) {
+        nd_trace_write("probe-miss\t%" PRIu64 "\t%" PRIu64 "\tregion", call, sample->frame);
+        return;
+    }
+    // The staging area holds only `shown`, tightly packed. Its display offset is NOT a buffer offset.
+    size_t stride = (size_t)shown.extent.width * 4;
+    const uint8_t *first = probe.mapped + sample->offset + box[1] * stride + (size_t)box[0] * 4;
+    uint64_t sum = nd_trace_rgb(first, stride, box[2], box[3]);
+    nd_trace_write("probe\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%d\t%d\t%u\t%u\t%d\t%d\t%u\t%u"
+                   "\t%u\t%u\t%u\t%u\t%" PRIu64, call, sample->frame, previous,
+                   crop.offset.x, crop.offset.y, crop.extent.width, crop.extent.height,
+                   shown.offset.x, shown.offset.y, shown.extent.width, shown.extent.height,
+                   box[0], box[1], box[2], box[3], sum);
+}
+
+void nd_probe_finish(unsigned slot, int fsr, int queued, uint64_t call) {
     Sample sample = probe.pending[slot];
     probe.pending[slot].frame = 0;
-    if (!sample.frame) return;
+    if (!sample.frame) {
+        ND_TRACE("probe-miss\t%" PRIu64 "\t0\tno-pending", call);
+        return;
+    }
     if (!queued) {
+        ND_TRACE("probe-miss\t%" PRIu64 "\t%" PRIu64 "\trejected", call, sample.frame);
         probe.dropped++;
         probe.previous.frame = 0;
         finish_budget();
@@ -250,6 +309,7 @@ void nd_probe_finish(unsigned slot, int fsr, int queued) {
         VkResult result = vk.vkInvalidateMappedMemoryRanges(vkc.device, 1, &range);
         if (result != VK_SUCCESS) {
             if (!probe.dropped) LOG("invalidate staging failed: %d", result);
+            ND_TRACE("probe-miss\t%" PRIu64 "\t%" PRIu64 "\tinvalidate", call, sample.frame);
             probe.dropped++;
             probe.previous.frame = 0;
             finish_budget();
@@ -264,6 +324,7 @@ void nd_probe_finish(unsigned slot, int fsr, int queued) {
             sample.source.offset.x, sample.source.offset.y, sample.source.extent.width, sample.source.extent.height,
             sample.shown.offset.x, sample.shown.offset.y, sample.shown.extent.width, sample.shown.extent.height);
     }
+    if (call && nd_trace_on()) trace_probe(&sample, call, previous);
     Report report = {.frame = sample.frame};
     memset(report.changes, '.', probe.stats.count);
     uint32_t width = sample.shown.extent.width, height = sample.shown.extent.height;
