@@ -50,6 +50,9 @@ static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static uint64_t frames_in;           // under mu
 static _Atomic uint64_t presented;
 static _Atomic int resized;
+// Optional diagnostics, set before either thread is started. The default remains latest-only.
+static int trace_present, trace_stages;
+static int colour_pending;           // under mu, requested only by vkp_frame
 
 // Written by the window thread during initialization, then only by the present thread.
 static uint64_t trace_epoch, trace_call;
@@ -292,10 +295,21 @@ typedef struct {
     uint64_t seq;                // when it was written (newest pending wins)
     VkSemaphore timeline; uint64_t value; int crop[4];
     uint64_t game_frame;         // the replayer's own present number, for the pre-present probe
+    uint64_t ready_ns;           // host handoff time, not GPU completion
     int lum_sample;
 } out_t;
 static out_t g_out[OUTS];
 static uint64_t g_out_seq;       // under mu
+
+static int tracing(const out_t *o) {
+    return trace_present && o && o->game_frame <= 16384;
+}
+
+// Caller holds mu. Keep the producer timeline intact until output_copy_done succeeds.
+static void discard_pending(out_t *o, const char *reason) {
+    if (tracing(o)) fprintf(stderr, "[totk-drop] %llu %s\n", (unsigned long long)o->game_frame, reason);
+    o->state = OUT_FREE;
+}
 
 static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
     for (uint32_t i = 0; i < vkc.memory.memoryTypeCount; i++)
@@ -325,7 +339,10 @@ int vkp_out_acquire(uint32_t w, uint32_t h, VkImage *image) {
             if (g_out[i].state == OUT_PENDING && (pick < 0 || g_out[i].seq < g_out[pick].seq) && output_copy_done(&g_out[i])) pick = i;
     uint64_t replaced = 0;
     if (pick >= 0) {
-        if (g_out[pick].state == OUT_PENDING) replaced = g_out[pick].game_frame;
+        if (g_out[pick].state == OUT_PENDING) {
+            replaced = g_out[pick].game_frame;
+            discard_pending(&g_out[pick], "reuse");
+        }
         g_out[pick].state = OUT_WRITING;
         g_out[pick].value = 0;
     }
@@ -377,6 +394,8 @@ void vkp_out_ready(int slot, VkSemaphore timeline, uint64_t value, const int cro
     out_t *o = &g_out[slot];
     o->timeline = timeline; o->value = value; o->seq = ++g_out_seq; o->state = OUT_PENDING;
     o->game_frame = game_frame;
+    o->ready_ns = tracing(o) ? SDL_GetTicksNS() : 0;
+    colour_pending = 0;
     o->lum_sample = lum_sample;
     if (crop) memcpy(o->crop, crop, sizeof o->crop); else memset(o->crop, 0, sizeof o->crop);
     uint64_t skipped[OUTS], seq = o->seq;
@@ -405,8 +424,48 @@ static int no_present(const out_t *out, const char *stage, int result) {
     return 0;
 }
 
-// One window frame: the newest game frame (out, may be NULL: the cycling colour) fitted with its aspect ratio.
+// Caller holds mu. Publishing a frame supersedes all other pending pictures.
+static int take_output(void) {
+    for (int i = 0; i < OUTS; i++) {
+        if (g_out[i].state != OUT_PENDING) continue;
+        g_out[i].state = OUT_SHOWING;
+        return i;
+    }
+    return -1;
+}
+
+typedef struct {
+    uint64_t outstanding, prior_ns, copy_ns;
+} stage_times;
+
+// mtl_present puts the output copy in its own submission. Observe the signal just
+// before that submission and then its own signal, after releasing the queue lock.
+// These are host observations (including wakeup time), not GPU execution timestamps.
+// Never retire an output here. The presentation fence still owns the final read.
+static int trace_producer(const out_t *out, uint64_t start, stage_times *times) {
+    uint64_t done;
+    if (!out->value || !out->timeline ||
+        vk.vkGetSemaphoreCounterValue(vkc.device, out->timeline, &done) != VK_SUCCESS) return 0;
+    uint64_t target = out->value - 1;
+    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                              .pSemaphores = &out->timeline, .pValues = &target};
+    times->outstanding = done < out->value ? out->value - done : 0;
+    uint64_t prior = start;
+    if (done < target) {
+        if (vk.vkWaitSemaphores(vkc.device, &wi, 100000000ULL) != VK_SUCCESS) return 0;
+        prior = SDL_GetTicksNS();
+    }
+    times->prior_ns = prior - start;
+    target = out->value;
+    if (done < target && vk.vkWaitSemaphores(vkc.device, &wi, 100000000ULL) != VK_SUCCESS) return 0;
+    times->copy_ns = done < target ? SDL_GetTicksNS() - prior : 0;
+    return 1;
+}
+
+// One window frame: the selected game frame (out, may be NULL: the cycling colour).
 static int present_one(uint64_t n, unsigned slot, out_t *out) {
+    int trace = tracing(out);
+    uint64_t frame_begin = trace ? SDL_GetTicksNS() : 0;
     if (atomic_exchange(&resized, 0) || !swapchain) {
         VkResult retire = vk.vkWaitForFences(vkc.device, FRAMES, in_flight, VK_TRUE, UINT64_MAX);
         if (!vk_check(retire, "swapchain retirement")) return no_present(out, "swap-retire", retire);
@@ -416,12 +475,15 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
     VkResult retire = vk.vkWaitForFences(vkc.device, 1, &in_flight[slot], VK_TRUE, UINT64_MAX);
     if (!vk_check(retire, "present slot retirement")) return no_present(out, "slot-retire", retire);
     uint32_t idx;
-    VkResult acquire = vk.vkAcquireNextImageKHR(vkc.device, swapchain, UINT64_MAX, image_ready[slot], VK_NULL_HANDLE, &idx);
-    if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
-        if (acquire == VK_ERROR_OUT_OF_DATE_KHR) atomic_store(&resized, 1);
-        else vk_check(acquire, "vkAcquireNextImageKHR");
-        return no_present(out, "acquire", acquire);
+    uint64_t acquire = trace ? SDL_GetTicksNS() : 0;
+    VkResult acquire_result = vk.vkAcquireNextImageKHR(vkc.device, swapchain, UINT64_MAX, image_ready[slot], VK_NULL_HANDLE, &idx);
+    uint64_t acquired = trace ? SDL_GetTicksNS() : 0;
+    if (acquire_result != VK_SUCCESS && acquire_result != VK_SUBOPTIMAL_KHR) {
+        if (acquire_result == VK_ERROR_OUT_OF_DATE_KHR) atomic_store(&resized, 1);
+        else vk_check(acquire_result, "vkAcquireNextImageKHR");
+        return no_present(out, "acquire", acquire_result);
     }
+    VkResult r = acquire_result;
     vk.vkResetFences(vkc.device, 1, &in_flight[slot]);
     VkCommandBuffer cb = cmd[slot];
     vk.vkResetCommandBuffer(cb, 0);
@@ -478,21 +540,25 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &render_done[idx], .swapchainCount = 1, .pSwapchains = &swapchain,
                            .pImageIndices = &idx};
-    int tracing = nd_trace_on();
-    uint64_t call = 0, begin = 0, end = 0;
+    int trace_wsi = nd_trace_on();
+    uint64_t call = 0, end = 0;
+    uint64_t lock = trace ? SDL_GetTicksNS() : 0;
     vk_queue_lock();   // the replayer submits on the same queue
+    uint64_t locked = trace ? SDL_GetTicksNS() : 0;
     VkResult s = vk.vkQueueSubmit2(vkc.queue, 1, &si, in_flight[slot]);
-    VkResult r = s;
     if (s == VK_SUCCESS) {
-        if (tracing) {
+        if (trace_wsi) {
             call = ++trace_call;
-            begin = nd_trace_ns();
+            frame_begin = nd_trace_ns();
         }
         r = vk.vkQueuePresentKHR(vkc.queue, &pi);
-        if (tracing) end = nd_trace_ns();
+        if (trace_wsi) end = nd_trace_ns();
     }
     vk_queue_unlock();
     if (!vk_check(s, "vkQueueSubmit2")) return no_present(out, "submit", s);
+    uint64_t queued_ns = trace ? SDL_GetTicksNS() : 0;
+    stage_times stages = {0};
+    int measured = trace && trace_stages && trace_producer(out, queued_ns, &stages);
     int queued = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
     if (call) {
         // These bound the host API call, not the scanout or even the time of acceptance.
@@ -513,8 +579,8 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
         }
 #endif
         nd_trace_write("wsi\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%u\t%d\t%" PRIu64
-                       "\t%" PRIu64 "\t%d\t%d\t%d\t%d", call, trace_epoch, seq, ticket, idx, (int)acquire,
-                       begin, end, (int)r, queued, via_fsr, probed);
+                       "\t%" PRIu64 "\t%d\t%d\t%d\t%d", call, trace_epoch, seq, ticket, idx,
+                       (int)acquire_result, frame_begin, end, (int)r, queued, via_fsr, probed);
     }
     // The graphics submit can still be reading the output even if queuing the present failed.
     if (out) {
@@ -528,6 +594,20 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
         }
         out->value = 0;   // this submit waited for the producer, and the consumer has now retired too
     }
+    if (trace) {
+        uint64_t elapsed = SDL_GetTicksNS() - queued_ns;
+        // Ticket, present result, queue-return time, pending age, acquire, queue lock,
+        // submit+present and completion wait (microseconds). Not panel scan-out times.
+        fprintf(stderr, "[totk-flow] %llu %d %llu %llu %llu %llu %llu %llu\n",
+                (unsigned long long)out->game_frame, (int)r, queued_ns / 1000ULL,
+                out->ready_ns ? (frame_begin - out->ready_ns) / 1000ULL : 0,
+                (acquired - acquire) / 1000ULL, (locked - lock) / 1000ULL,
+                (queued_ns - locked) / 1000ULL, elapsed / 1000ULL);
+        if (trace_stages)
+            fprintf(stderr, "[totk-stage] %llu %d %llu %llu %llu\n",
+                    (unsigned long long)out->game_frame, measured, (unsigned long long)stages.outstanding,
+                    stages.prior_ns / 1000ULL, stages.copy_ns / 1000ULL);
+    }
     if (probed) nd_probe_finish(slot, via_fsr, queued, call);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) atomic_store(&resized, 1);
     else if (r != VK_SUCCESS) { vk_check(r, "vkQueuePresentKHR"); return 0; }
@@ -537,17 +617,20 @@ static int present_one(uint64_t n, unsigned slot, out_t *out) {
 
 static void *present_thread(void *unused) {
     (void)unused;
-    uint64_t shown = 0;
     unsigned slot = 0;
     for (;;) {
         pthread_mutex_lock(&mu);
-        while (frames_in == shown) pthread_cond_wait(&cv, &mu);
-        shown = frames_in;   // frames that came while the last one was shown are skipped: only the newest counts
-        int pick = -1;
-        for (int i = 0; i < OUTS; i++) if (g_out[i].state == OUT_PENDING && (pick < 0 || g_out[i].seq > g_out[pick].seq)) pick = i;
-        if (pick >= 0) g_out[pick].state = OUT_SHOWING;
+        // A pending image can be reclaimed by the writer before we wake. A notification
+        // alone must never turn into a blank frame.
+        int pick;
+        while ((pick = take_output()) < 0 && !colour_pending)
+            pthread_cond_wait(&cv, &mu);
+        uint64_t shown = frames_in;
+        colour_pending = 0;
         pthread_mutex_unlock(&mu);
         if (present_one(shown, slot, pick >= 0 ? &g_out[pick] : NULL)) slot = (slot + 1) % FRAMES;
+        else if (pick >= 0 && tracing(&g_out[pick]))
+            fprintf(stderr, "[totk-drop] %llu error\n", (unsigned long long)g_out[pick].game_frame);
         if (pick >= 0) {
             pthread_mutex_lock(&mu);
             if (g_out[pick].state == OUT_SHOWING) g_out[pick].state = OUT_FREE;
@@ -564,6 +647,10 @@ int vkp_init(SDL_Window *window) {
     pthread_once(&trace_once, trace_init);
 #endif
     if (!create_swapchain()) LOG("window has no area yet; swapchain deferred");
+    const char *trace = getenv("TOTK_PRESENT_TRACE");
+    trace_stages = trace && !strcmp(trace, "stages");
+    trace_present = trace_stages || (trace && !strcmp(trace, "1"));
+    if (trace_present) LOG("present trace stages=%d limit=16384", trace_stages);
     pthread_t t;
     if (pthread_create(&t, NULL, present_thread, NULL)) { LOG("present thread"); return 0; }
     return 1;
@@ -571,6 +658,7 @@ int vkp_init(SDL_Window *window) {
 
 void vkp_frame(void) {
     pthread_mutex_lock(&mu);
+    colour_pending = 1;
     frames_in++;
     pthread_cond_signal(&cv);
     pthread_mutex_unlock(&mu);

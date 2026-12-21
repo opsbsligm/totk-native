@@ -14,6 +14,9 @@ class PresentFailures(unittest.TestCase):
             source.write_text(r'''
 #include <assert.h>
 #include <unistd.h>
+#include <SDL3/SDL.h>
+static Uint64 test_now = 1000000000;
+#define SDL_GetTicksNS() (test_now)
 #include "vk/present.c"
 
 // A raw stderr write bypasses the stream lock and can split a source-image log line.
@@ -93,6 +96,57 @@ static void test_output_retirement(void) {
     copy_completed = 9;
     assert(vkp_out_acquire(1280, 720, &image) == -1 && destroyed_output == 1);
     assert(g_out[0].state == OUT_FREE && !g_out[0].img && !g_out[0].value);
+    // An output reclaimed by the writer is not a request for the cycling colour.
+    assert(take_output() == -1 && !colour_pending);
+    vkp_frame();
+    assert(take_output() == -1 && colour_pending);
+}
+static void test_pending_output(void) {
+    memset(g_out, 0, sizeof g_out);
+    vkp_out_ready(0, (VkSemaphore)1, 11, NULL, 41, 0);
+    vkp_out_ready(1, (VkSemaphore)1, 12, NULL, 42, 0);
+    assert(!colour_pending && g_out[0].state == OUT_FREE && g_out[0].value == 11);
+    assert(!output_copy_done(&g_out[0]) && take_output() == 1 && take_output() == -1);
+}
+static uint64_t retired, timeline_waits, fail_at;
+static VkResult counter(VkDevice device, VkSemaphore timeline, uint64_t *done) {
+    (void)device;
+    assert(timeline == (VkSemaphore)1);
+    *done = retired;
+    return VK_SUCCESS;
+}
+static VkResult observe(VkDevice device, const VkSemaphoreWaitInfo *wait, uint64_t timeout) {
+    (void)device;
+    assert(timeout == 100000000ULL && wait->semaphoreCount == 1 && *wait->pSemaphores == (VkSemaphore)1);
+    uint64_t target = *wait->pValues;
+    assert(target > retired && (target == 8 || target == 9));
+    timeline_waits++;
+    if (fail_at == target) return VK_TIMEOUT;
+    retired = target;
+    test_now += target == 8 ? 40000000 : 120000;
+    return VK_SUCCESS;
+}
+static void test_producer_timeline(void) {
+    vk.vkGetSemaphoreCounterValue = counter;
+    vk.vkWaitSemaphores = observe;
+    out_t out = {.timeline=(VkSemaphore)1, .value=9, .state=OUT_SHOWING};
+    stage_times times;
+    for (uint64_t done = 6; done <= 10; done++) {
+        retired = done;
+        timeline_waits = 0;
+        assert(trace_producer(&out, test_now, &times));
+        assert(times.outstanding == (done < 9 ? 9 - done : 0));
+        assert(times.prior_ns == (done < 8 ? 40000000 : 0));
+        assert(times.copy_ns == (done < 9 ? 120000 : 0));
+        assert(timeline_waits == (done < 8 ? 2 : done < 9 ? 1 : 0));
+    }
+    for (fail_at = 8; fail_at <= 9; fail_at++) {
+        retired = 7;
+        assert(!trace_producer(&out, test_now, &times));
+        assert(out.state == OUT_SHOWING && out.value == 9);
+    }
+    out.value = 0;
+    assert(!trace_producer(&out, test_now, &times));
 }
 int main(void) {
  vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR=caps;vk.vkGetPhysicalDeviceSurfaceFormatsKHR=formats;
@@ -100,6 +154,8 @@ int main(void) {
  vk.vkGetSwapchainImagesKHR=get_images;vk.vkCreateImageView=view;
  for(scenario=1;scenario<=5;scenario++) {created=destroyed=view_calls=0;assert(!create_swapchain());assert(!swapchain && !nimages && !view_calls);assert(created==destroyed);}
  test_output_retirement();
+ test_pending_output();
+ test_producer_timeline();
  return 0;
 }
 ''')
