@@ -137,6 +137,11 @@ static uint32_t memory_type(uint32_t bits) {
 // Game commands recorded per frame: barriers with their image layout changes, and rendering begun by pass_begin.
 static PFN_vkCmdPipelineBarrier2 g_real_barrier;
 static vkb_cnt g_n_barriers, g_n_img_barriers, g_n_passes;
+enum { GAME_BARRIER_OFF, GAME_BARRIER_PROFILE, GAME_BARRIER_COALESCE };
+enum { GAME_BARRIER_UNKNOWN_MASK = 256 };
+static int g_game_barrier_mode;
+static vkb_cnt g_game_barrier_masks[GAME_BARRIER_UNKNOWN_MASK + 1];
+static vkb_cnt g_game_barrier_covered;
 static _Atomic uint64_t g_timing_passes, g_timing_draws;
 static uint64_t g_parts;
 _Atomic uint64_t vkb_lock_wait_ns[LK_COUNT], vkb_lock_waits[LK_COUNT], vkb_step_ns[PK_COUNT], vkb_step_n[PK_COUNT];
@@ -296,6 +301,9 @@ static void backend_init(void) {
         void retire_start(void);
         if (ok) retire_start();
         if (ok) {
+            const char *barriers = getenv("TOTK_VK_GAME_BARRIERS");
+            if (barriers && !strcmp(barriers, "profile")) g_game_barrier_mode = GAME_BARRIER_PROFILE;
+            if (barriers && !strcmp(barriers, "coalesce")) g_game_barrier_mode = GAME_BARRIER_COALESCE;
             g_real_barrier = vk.vkCmdPipelineBarrier2; vk.vkCmdPipelineBarrier2 = count_barrier;
             g_real_alloc = vk.vkAllocateMemory; vk.vkAllocateMemory = count_alloc;
             g_real_free = vk.vkFreeMemory; vk.vkFreeMemory = count_free;
@@ -2866,6 +2874,20 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     uint64_t passes = vkb_cnt_sum(g_n_passes);
     atomic_store_explicit(&g_timing_passes, passes, memory_order_relaxed);
     atomic_store_explicit(&g_timing_draws, vkb_draw_count(), memory_order_relaxed);
+    if (g_game_barrier_mode && n % 300 == 0) {
+        uint64_t total = 0, covered = vkb_cnt_sum(g_game_barrier_covered);
+        static uint64_t previous[GAME_BARRIER_UNKNOWN_MASK + 1];
+        for (unsigned mask = 0; mask <= GAME_BARRIER_UNKNOWN_MASK; mask++) {
+            uint64_t count = vkb_cnt_sum(g_game_barrier_masks[mask]);
+            if (count != previous[mask])
+                VLOG("game barrier mask %#x: %llu since last sample", mask, (unsigned long long)(count - previous[mask]));
+            total += count;
+            previous[mask] = count;
+        }
+        VLOG("game barriers present %llu: requested %llu, covered %llu, emitted %llu",
+             (unsigned long long)n, (unsigned long long)total, (unsigned long long)covered,
+             (unsigned long long)(total - (g_game_barrier_mode == GAME_BARRIER_COALESCE ? covered : 0)));
+    }
     if (dm_stats() && (n == 1 || n % 300 == 0)) {
         uint64_t sl, sm;
         vkb_shader_stats(&sl, &sm);
@@ -3090,6 +3112,7 @@ static int chunk_end_at(const mt_chunk *c, int hidx, const uint8_t *p);
 static void walk_command(uint32_t op, const uint8_t *a);
 static int mt_condition_next(const mt_chunk *c);
 static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_chunk *c) {   // 1: stopped at the chunk's end
+    int barrier_covers = 0;
     for (;;) {
         op_hdr h;
         memcpy(&h, p, sizeof h);
@@ -3107,10 +3130,13 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
             p += h.size;
             continue;
         }
+        // Each replay invocation starts without a prior barrier. Only CPU-only commands can carry coverage
+        // forward. A call can emit GPU work, and target changes can submit the current command buffer.
+        int keep_coverage = 0;
         switch (h.op) {
         case OP_END: return 0;
         case OP_BEGIN: break;
-        case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }
+        case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; barrier_covers = 0; continue; }
         case OP_CALL: { const uint8_t *t; memcpy(&t, a, 8); exec_ops(t, depth + 1, mode, hidx, c); break; }
         case OP_SIGNAL_EVENT: {   // a chunk: the walk posted it
             if (mode == EX_CHUNK) break;
@@ -3132,7 +3158,7 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
         case OP_CLEAR_COLOR: if (g_render_off) vkb_cnt_add(g_cond_skipped, 1); else if (g_ok == 1) clear_color((const p_clear_color *)a); break;
         case OP_CLEAR_DS: if (g_render_off) vkb_cnt_add(g_cond_skipped, 1); else if (g_ok == 1) clear_ds((const p_clear_ds *)a); break;
         case OP_CLEAR_TEX: if (g_ok == 1) clear_tex((const p_clear_tex *)a); break;
-        case OP_COPY_STRIDE: vkb_copy_stride(((const p_copy_stride *)a)->stride); break;
+        case OP_COPY_STRIDE: vkb_copy_stride(((const p_copy_stride *)a)->stride); keep_coverage = 1; break;
         case OP_COPY_B2T: if (g_ok == 1) vkb_copy_buf_tex((const p_copy_b2t *)a, 1); break;
         case OP_COPY_T2B: if (g_ok == 1) vkb_copy_buf_tex((const p_copy_b2t *)a, 0); break;
         case OP_COPY_T2T: if (g_ok == 1) vkb_copy_tex_tex((const p_copy_t2t *)a); break;
@@ -3140,16 +3166,30 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
         case OP_POLY_OFFSET: case OP_BLEND_COLOR: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_UBO:
         case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_IMG: case OP_DEPTH_CLAMP: case OP_RASTER_DISCARD: case OP_PRIM_RESTART:
             vkb_state(h.op, a);
+            keep_coverage = 1;
             break;
         case OP_DRAW: case OP_DRAW_IDX:
             if (g_render_off) { vkb_cnt_add(g_cond_skipped, 1); rt_log(1); break; }
             if (g_ok == 1) vkb_draw(a, h.op == OP_DRAW_IDX);
             break;
         case OP_DISPATCH: if (g_ok == 1) vkb_dispatch(a); break;
-        case OP_BARRIER:   // [temporary] everything before is visible to everything after
-            if (g_ok == 1) { pass_end_why(PE_BARRIER); full_barrier(vkb_cmd()); }
+        case OP_BARRIER:
+            if (g_ok == 1) {
+                pass_end_why(PE_BARRIER);
+                if (g_game_barrier_mode) {
+                    uint32_t mask;
+                    memcpy(&mask, a, sizeof mask);
+                    vkb_cnt_add(g_game_barrier_masks[mask < GAME_BARRIER_UNKNOWN_MASK ? mask : GAME_BARRIER_UNKNOWN_MASK], 1);
+                    if (barrier_covers) vkb_cnt_add(g_game_barrier_covered, 1);
+                }
+                // Today every guest mask uses the same global Vulkan barrier. Two such barriers with no device
+                // commands between them cover the same earlier writes and later accesses.
+                if (g_game_barrier_mode != GAME_BARRIER_COALESCE || !barrier_covers) full_barrier(vkb_cmd());
+                barrier_covers = 1;
+                keep_coverage = 1;
+            }
             break;
-        case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BIND_SAMP: break;
+        case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BIND_SAMP: keep_coverage = 1; break;
         // rendering enable / conditional rendering: draws and clears are skipped while off (dispatches are not)
         case OP_RENDER_ENABLE: g_render_off = !((const p_flag *)a)->value; break;
         case OP_RENDER_COND:
@@ -3161,6 +3201,7 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
             if (!g_op_said[h.op]++) VLOG("command %u not replayed yet (steps 2-5 of milestone 3.3)", h.op);
             break;
         }
+        if (!keep_coverage) barrier_covers = 0;
         p += h.size;
     }
 }
