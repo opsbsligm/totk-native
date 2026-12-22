@@ -63,7 +63,7 @@ OPTIONAL_METRICS = ['@work_ms', '@proc_cpu_ms', '@upload_ms', '@mprotect_ms', '@
 # so a case measures the arm and nothing else, and an --env arm may not set them either.
 RESERVED_ENV = ('TOTK_POOL_COPY', 'TOTK_POOL_IMPORT', 'TOTK_WRITE_WATCH', 'TOTK_POOL_MEM',
                 'TOTK_INPUT_SCRIPT', 'TOTK_INPUT_FIFO', 'LD_PRELOAD', 'TOTK_HEADLESS', 'TOTK_SHOT',
-                'TOTK_GPU_PASSPROF', 'TOTK_STATS')
+                'TOTK_GPU_PASSPROF', 'TOTK_GPU_PASSPROF_DRAWS', 'TOTK_STATS')
 
 
 def inventory(root):
@@ -668,6 +668,7 @@ def summarize(case):
                    original_saves_unchanged=result['player_saves_unchanged'],
                    focus_restored=True, hardware_validated=False,
                    gpu_passprof_after_s=session.get('gpu_passprof_after_s'),
+                   gpu_passprof_draws=session.get('gpu_passprof_draws'),
                    gpu_pass_profile=passes or None,
                    limits=(['GPU pass profiling active: this run is a pass breakdown, not a frame-rate sample']
                            if session.get('gpu_passprof_after_s') else []) +
@@ -765,6 +766,11 @@ def run(args):
         # A window of frames gets a timestamp pair per render pass; the report waits for the GPU, so that run is a
         # diagnostic and not a frame-rate sample. The window opens after the scene has settled, not at a frame number.
         env['TOTK_GPU_PASSPROF'] = str(passprof)
+    passprof_draws = getattr(args, 'gpu_passprof_draws', 0)
+    if passprof_draws:
+        # A pure delay can expire on the title screen (the save load and its movie run long); this gate makes the
+        # window wait until a presented frame records at least this many draws - the real scene's workload.
+        env['TOTK_GPU_PASSPROF_DRAWS'] = str(passprof_draws)
     # An A/B arm of one development switch: the caller names the variable, the harness owns every other one.
     extra = arm_env(getattr(args, 'env', []), env)
     if not periodic_stats:
@@ -788,6 +794,7 @@ def run(args):
         settings_sha256=settings_sha256, hud_settle_seconds=args.hud_settle_seconds,
         periodic_stats=periodic_stats,
         window_size=list(size), gpu_passprof_after_s=passprof or None,
+        gpu_passprof_draws=passprof_draws or None,
         extra_env=extra or None,
         command=command), indent=2) + '\n')
 
@@ -945,6 +952,10 @@ def main():
     run_parser.add_argument('--gpu-passprof-after', type=int, default=0, metavar='SECONDS',
                             help='open a GPU timestamp window over the render passes this many seconds into the run '
                                  '(diagnostic run; the game reports the window by pass kind)')
+    run_parser.add_argument('--gpu-passprof-draws', type=int, default=0, metavar='DRAWS',
+                            help='with --gpu-passprof-after: the window additionally waits until a presented frame '
+                                 'records at least this many draws, so a long title/load movie cannot eat the delay '
+                                 '(0 = pure delay, the old behaviour)')
     run_parser.add_argument('--stick', action='append', default=[], metavar='SEQ,LX,LY[,RX,RY],HOLD',
                             help='hold a stick (int16 units) for HOLD frames, run after the load and before the '
                                  'sample; repeatable, run in order. TOTK moves Link with the left stick and turns '
