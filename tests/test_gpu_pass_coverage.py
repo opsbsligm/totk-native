@@ -115,7 +115,10 @@ int main(int argc, char **argv) {
         source = directory / 'gate.c'
         binary = directory / 'gate'
         source.write_text('#include <assert.h>\n' + prefix + helpers + window + main)
-        subprocess.run(['cc', '-std=c17', '-O1', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)],
+        # glibc hides setenv behind _POSIX_C_SOURCE under -std=c17; macOS clang does not, so the test
+        # must declare the feature macro itself to compile the same source on both toolchains.
+        subprocess.run(['cc', '-std=c17', '-O1', '-D_POSIX_C_SOURCE=200809L',
+                        '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)],
                        check=True, timeout=15)
         return binary
 
