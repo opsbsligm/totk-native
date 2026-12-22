@@ -30,6 +30,20 @@ python3 build.py build --dump /mnt/my-dump --work /mnt/totk-build
 
 运行器校验程序、ExeFS 模块和依赖摘要、检查资源尺寸，`--verify` 校验全部文件内容。启动前对现有存档做内容去重、逐文件校验和原子快照备份，源文件变化则中止。存档位于 XDG 用户数据目录，缓存单独保存在 XDG 缓存目录；两个游戏互不覆盖。六轴方向、实体按键、不同机器上的游戏运行和性能由实际玩家验收；`hardware_validated=false` 针对本仓本次重建产物。
 
+## 开发进度
+
+基线日期：2026-12-22（Asia/Shanghai）。当前阶段：G0 固定基线 + 差距矩阵，`hardware_validated=false`，Deck 实机切片验收尚未完成。
+
+近期主线（`main`，最新在前）：
+
+- 2026-12-22 图形层收敛：测量并合并游戏命令中冗余的全局屏障（`barrier-narrow`）；GPU pass profile 等待场景帧自身绘制完成后再开启（`passprof-scene-gate`）；passprof 门禁 harness 补 `_POSIX_C_SOURCE` 声明。
+- 2026-12-21 融合 present 呈现诊断：`nd_trace` 侧车与 stderr flow/stage 计时并存（`present-probe-merged`）。
+- 2026-12-19 Linux 逐票呈现诊断：present-trace 侧车、探针调用序号与源框像素和（`9615606c`）。
+- 2026-12-12 图形正确性一批修复：uniform 跨提交重复释放、按命令顺序同步重叠读写、按字节阻止过期 uniform 覆盖、inline uniform 更新不再提前结束 render pass；绘制繁忙时可选限速着色器预编译。
+- 2026-12-11 闪烁候选吸收社区翻译器全量修复（0007–0011）作为 D16 阴影比较修复。
+
+验收边界：上述均为源码、单元回归与 CI 静态/构建证据，不构成 Deck 实机可玩或长时稳定结论；六轴方向、实体按键、不同机器上的运行与性能由实际玩家验收，帧上限不是稳定帧率承诺。完整游戏构建与 Deck 部署属后续私有验收，不因 CI 绿色标为完成。
+
 ## 开发与分享
 
 `src/` 或 `runtime/` 是生产运行时，`tools/` 是版本校验与生成/构建工具，`packaging/` 是运行入口，`tests/` 是公共回归测试。历史上游文档位于 `docs/upstream/`，本 README 是 Linux 发行入口。
