@@ -2175,7 +2175,11 @@ int vkb_ready(void) { return g_ok == 1; }
 // inflate small draws. Naming one present in advance proved uncatchable twice, because nothing knows which present lands
 // in the scene the harness walked to, so the window is a delay from play and the report aggregates it by pass kind -
 // extent, formats and first fragment shader - ranked by total GPU time, with the per-frame totals beside it
-// (development).
+// (development). A pure delay also proved uncatchable once: the save load and its movie run long enough that the delay
+// expires on the title screen, so with TOTK_GPU_PASSPROF_DRAWS=<draws> the window additionally waits until one
+// presented frame records at least that many draws of its own - the real scene's workload, far above any title or
+// loading screen. The comparison is that frame's draws, not the running total: the total crosses any threshold during
+// the title anyway.
 enum { PP_MAX = 8192, PP_FRAMES = 4, PP_KINDS = 256 };
 typedef struct { uint32_t w, h, ncolor, fmt0, depth, draws; uint64_t draws0, frame; char key[16]; } pp_info;
 typedef struct { char kind[80]; uint32_t count; uint64_t draws; double ms, max_ms; } pp_kind;
@@ -2199,6 +2203,11 @@ static long pp_after_s(void) {   // start the window this many seconds after the
     return at;
 }
 static int pp_on(void) { return g_pp_started && !g_pp_done && g_pp_frames < PP_FRAMES; }
+static long pp_draws_gate(void) {   // 0 (default): pure delay, the old behaviour
+    static long at = -1;
+    if (at < 0) { const char *e = getenv("TOTK_GPU_PASSPROF_DRAWS"); at = e ? atol(e) : 0; }
+    return at;
+}
 void vkb_passprof_note(const char *key) {   // vkb_draw.c: the first fragment shader of the open pass
     if (g_pp_open < 0 || !key) return;
     pthread_mutex_lock(&g_pp_mu);
@@ -2329,9 +2338,17 @@ static void pp_report(void) {   // once the window is full: wait for the GPU, re
 // drops cannot leave the profile waiting for a present that never comes.
 static void pp_window(void) {
     if (pp_after_s() <= 0 || g_pp_done || vkb_frame() < 1) return;   // off: nothing timed, nothing allocated
-    if (!g_pp_t0) { g_pp_t0 = runtime_now_ns(); return; }
+    static uint64_t seen;   // the running total at the previous present: the gate reads one frame's own draws
+    uint64_t draws = atomic_load_explicit(&g_timing_draws, memory_order_relaxed);
+    if (!g_pp_t0) { g_pp_t0 = runtime_now_ns(); seen = draws; return; }
+    uint64_t frame_draws = draws - seen;
+    seen = draws;
     if (!g_pp_started) {   // the window opens at a present, never mid-frame: a frame half in the window is not measurable
         if ((runtime_now_ns() - g_pp_t0) / 1000000000ull < (uint64_t)pp_after_s()) return;
+        if (pp_draws_gate() > 0 && frame_draws < (uint64_t)pp_draws_gate()) {
+            g_pp_t0 = runtime_now_ns();   // still title/loading work: re-arm the delay and keep waiting for the scene
+            return;
+        }
         g_pp_started = 1;
         return;
     }

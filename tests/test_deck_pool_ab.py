@@ -140,12 +140,27 @@ class HarnessTest(unittest.TestCase):
             write_case(case, 100, 200)
             session = json.loads((case / 'session.json').read_text())
             session['gpu_passprof_after_s'] = 40
+            session['gpu_passprof_draws'] = 6000
             (case / 'session.json').write_text(json.dumps(session))
             summary = harness.summarize(case)
             self.assertEqual(summary['gpu_passprof_after_s'], 40)
+            self.assertEqual(summary['gpu_passprof_draws'], 6000)
             self.assertIn('GPU pass profiling active: this run is a pass breakdown, not a frame-rate sample',
                           summary['limits'])
             self.assertIsNone(summary['gpu_pass_profile'])       # no log in this case: nothing invented
+
+    def test_the_draws_gate_is_a_reserved_variable_and_an_arm_may_not_move_it(self):
+        self.assertIn('TOTK_GPU_PASSPROF_DRAWS', harness.RESERVED_ENV)
+        with self.assertRaises(SystemExit):
+            harness.arm_env(['TOTK_GPU_PASSPROF_DRAWS=1'], {})
+
+    def test_a_session_without_the_draws_gate_reports_no_gate(self):
+        with tempfile.TemporaryDirectory() as name:
+            case = Path(name)
+            write_case(case, 100, 200)
+            summary = harness.summarize(case)
+            self.assertIsNone(summary['gpu_passprof_after_s'])
+            self.assertIsNone(summary['gpu_passprof_draws'])
 
     def test_late_gpu_timestamps_are_attributed_to_their_frame_when_available(self):
         with tempfile.TemporaryDirectory() as name:
