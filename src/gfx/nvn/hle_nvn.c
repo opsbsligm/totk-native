@@ -1361,30 +1361,51 @@ int dm_nvn_pin_has_serial(uint64_t serial) {   /* nvn_mtl.m (texture finalize): 
     return has;
 }
 static size_t home_ptr(const pin_t *p, size_t cap) { return ptr_slot(p, cap); }
-static size_t pin_decide(uint64_t now, size_t *recent_out) {   /* g_pin_mu held; the window's walk is complete */
+/* Decision, split across submits (2026-12-23): the old pin_decide walked all ~46,000 live copies and freed ~20,000 of
+   them in ONE submit while holding both locks — 10.35 ms measured on the Deck, once every PIN_SWEEP_SUBMITS submits,
+   which is the 301-frame-periodic long frame in prof-log 20261223. Now the decision has two phases: begin marks and
+   collects (one atomic pass, ~1 ms), then finish frees the collected entries in batches under a wall-time budget, one
+   batch per submit, so no submit ever pays the whole decision. An entry re-pinned between batches (a recording in
+   progress took it again) is skipped, not freed. pin_sweep (the probe's whole-sweep path) keeps the old synchronous
+   behaviour by draining the batches in one call. */
+#define PIN_FREE_BUDGET_NS 1000000ull   /* per submit: at most this much wall time in the freeing batches */
+static pin_t **g_pin_del; static size_t g_pin_del_n, g_pin_del_cap, g_pin_del_pos, g_pin_del_freed, g_pin_del_recent;
+static uint64_t g_pin_del_now; static int g_pin_deciding;
+static size_t pin_decide_begin(uint64_t now) {   /* g_pin_mu held; the window's walk is complete: mark, then collect */
     mtl_pin_refs(pin_mark);
     size_t recent = 0, nf = 0;
-    static pin_t **gone; static size_t gone_cap;
     for (size_t i = 0; i < g_pin_cap; i++) {
         pin_t *p = g_pin_tab[i]; if (!p) continue;
         if (p->last_pin + PIN_SWEEP_SUBMITS > now) { p->alive_sweep = g_pin_sweep_id; recent++; }
         if (g_pin_sweep_id - p->alive_sweep >= 2) {
-            if (nf == gone_cap) { gone_cap = gone_cap ? gone_cap * 2 : 4096; gone = realloc(gone, gone_cap * sizeof *gone); if (!gone) die("texture pin sweep list"); }
-            gone[nf++] = p;
+            if (nf == g_pin_del_cap) { g_pin_del_cap = g_pin_del_cap ? g_pin_del_cap * 2 : 4096; g_pin_del = realloc(g_pin_del, g_pin_del_cap * sizeof *g_pin_del); if (!g_pin_del) die("texture pin sweep list"); }
+            g_pin_del[nf++] = p;
         }
     }
-    for (size_t f = 0; f < nf; f++) {   /* out of both tables in place (a rebuild of both took ~2 ms at 46,000 copies), then freed */
-        pin_t *p = gone[f]; size_t j;
+    g_pin_del_n = nf; g_pin_del_pos = 0; g_pin_del_freed = 0; g_pin_del_now = now; g_pin_del_recent = recent;
+    return nf;
+}
+/* Free collected entries until the budget runs out; returns 1 when the decision is complete (sweep id advanced, the
+   window can restart), 0 when more batches are due. Entries re-pinned or re-marked since collection stay alive. */
+static int pin_decide_finish(uint64_t budget_ns) {   /* g_pin_mu held */
+    uint64_t t0 = now_ns(); size_t f = g_pin_del_pos, nf = g_pin_del_n;
+    for (; f < nf; f++) {
+        pin_t *p = g_pin_del[f];
+        if (p->last_pin + PIN_SWEEP_SUBMITS > g_pin_del_now || g_pin_sweep_id - p->alive_sweep < 2) continue;   /* re-pinned or re-marked since collection: it stays */
+        size_t j;
         for (j = pin_slot(p->t.serial, g_pin_cap); g_pin_tab[j] != p; j = (j + 1) & (g_pin_cap - 1)) if (!g_pin_tab[j]) die("texture pin table lost an entry");
         probe_delete(g_pin_tab, g_pin_cap, j, home_serial);
         for (j = ptr_slot(p, g_pin_ptrs.cap); g_pin_ptrs.v[j] != p; j = (j + 1) & (g_pin_ptrs.cap - 1)) if (!g_pin_ptrs.v[j]) die("texture pin set lost an entry");
         probe_delete(g_pin_ptrs.v, g_pin_ptrs.cap, j, home_ptr);
         if (g_pin_gone_n == g_pin_gone_cap) { g_pin_gone_cap = g_pin_gone_cap ? g_pin_gone_cap * 2 : 4096; g_pin_gone = realloc(g_pin_gone, g_pin_gone_cap * sizeof *g_pin_gone); if (!g_pin_gone) die("texture pin sweep list"); }
         g_pin_gone[g_pin_gone_n++] = p->t.serial;
-        g_pin_ptrs.n--; g_pin_n--; free(p);
+        g_pin_ptrs.n--; g_pin_n--; g_pin_del_freed++; free(p);
+        if ((f & 63) == 63 && now_ns() - t0 > budget_ns) { f++; break; }   /* budget spent: the rest next submit (f++ so this entry is not freed twice) */
     }
-    g_pin_freed += nf; g_pin_sweep_id++; *recent_out = recent;
-    return nf;
+    g_pin_del_pos = f;
+    if (f < nf) return 0;
+    g_pin_freed += g_pin_del_freed; g_pin_sweep_id++; g_pin_deciding = 0;
+    return 1;
 }
 /* The replay thread, before a submit's replay (no replay state is being built). */
 static void pin_step(uint64_t now) {
@@ -1395,11 +1416,17 @@ static void pin_step(uint64_t now) {
     if (!g_pin_win_end) pin_window_start(now);
     pin_scan((g_pin_scan_cap + PIN_SCAN_SLICES - 1) / PIN_SCAN_SLICES);
     size_t freed = 0, recent = 0; int decided = 0;
-    if (now >= g_pin_win_end && g_pin_scan_done) {
+    if (g_pin_deciding) {   /* a decision's freeing batches are still due: continue them */
         uint64_t td = now_ns();
-        if (g_pin_scan_ok) { freed = pin_decide(now, &recent); decided = 1; } else skipped++;
+        if (pin_decide_finish(PIN_FREE_BUDGET_NS)) { decided = 1; freed = g_pin_del_freed; recent = g_pin_del_recent; windows++; pin_window_start(now); }   /* the window counts once, where its decision completes */
         uint64_t dd = now_ns() - td; if (dd > ns_decide_max) ns_decide_max = dd;
-        windows++; pin_window_start(now);
+    } else if (now >= g_pin_win_end && g_pin_scan_done) {
+        uint64_t td = now_ns();
+        if (g_pin_scan_ok) {
+            pin_decide_begin(now); recent = g_pin_del_recent;
+            if (pin_decide_finish(PIN_FREE_BUDGET_NS)) { decided = 1; freed = g_pin_del_freed; windows++; pin_window_start(now); } else g_pin_deciding = 1;   /* split: the window restarts where the last batch lands */
+        } else { skipped++; windows++; pin_window_start(now); }   /* the window is incomplete: no decision, but it must restart and count (as before) */
+        uint64_t dd = now_ns() - td; if (dd > ns_decide_max) ns_decide_max = dd;
     }
     size_t live = g_pin_n; uint64_t marks = g_pin_marks;
     pthread_mutex_unlock(&g_pin_mu); pthread_mutex_unlock(&g_copy_mu);
@@ -1414,7 +1441,8 @@ static void pin_step(uint64_t now) {
 static void pin_sweep(uint64_t now, int force) {
     (void)force;
     pthread_mutex_lock(&g_copy_mu); pthread_mutex_lock(&g_pin_mu);
-    pin_window_start(now); pin_scan(g_cbk_cap); size_t recent; if (g_pin_scan_ok) pin_decide(now, &recent);
+    while (g_pin_deciding && !pin_decide_finish(UINT64_MAX)) {}   /* drain any split decision in progress first */
+    pin_window_start(now); pin_scan(g_cbk_cap); if (g_pin_scan_ok) { pin_decide_begin(now); pin_decide_finish(UINT64_MAX); }
     g_pin_win_end = 0;   /* the next pin_step starts a fresh window */
     pthread_mutex_unlock(&g_pin_mu); pthread_mutex_unlock(&g_copy_mu);
     pin_gone_flush();
