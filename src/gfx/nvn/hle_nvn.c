@@ -3059,6 +3059,17 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
         tpush(0, fr); tpush(1, wk); tpush(2, nv);
         trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv);
+        // 主线程轮询+让出的逐帧增量（301 帧周期尖峰归因）：出图线程即客体主线程，work_ms 里
+        // 引擎等 ModuleSystem worker 的纯轮询+让出若翻倍，会先在这里现形。
+        // Per-frame delta of the guest main thread's poll-yield time: if the engine's
+        // "wait for all workers" polling doubles inside a spike's work_ms, it shows up here first.
+        {
+            static uint64_t pyn2, pyns2; uint64_t yn2 = 0, yns2 = 0;
+            dm_main_yield_stats(&yn2, &yns2);
+            trow(f, "@main_yield_n", (double)(yn2 - pyn2));
+            trow(f, "@main_yield_ms", (double)(yns2 - pyns2) / 1e6);
+            pyn2 = yn2; pyns2 = yns2;
+        }
         // 慢帧归因（只在开 DM_NVN_TSV 时取）：本帧出图线程 CPU 时间（换线程记 −1）、进程全部线程 CPU、取图等待按帧累计、出图调用时刻（与 GPU / 上屏时刻同基：进程起点 ms）
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
         trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
@@ -3109,6 +3120,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         }
         double up_ms = mtl_upload_ns_take() / 1e6; trow(f, "@upload_ms", up_ms);
         trow(f, "@upload_gpu_ms", mtl_upload_gpu_ns_take() / 1e6);
+        trow(f, "@pc_back_ms", mtl_pc_back_ns_take() / 1e6);   // 诊断：retire 线程池写回（pc_back）本帧耗时 | Diagnostic: retire thread pool writeback (pc_back) time this frame
         // 分账：本帧提交线程同步创建数 + 与 UIMSG 同一时钟的时刻（离线按读取画面区间把帧分成 前端 / 读取 / 局内）
         // Accounting: number of synchronous creations on the submit thread this frame + a timestamp on the same clock as UIMSG (offline, frames are split into front end / loading / in-run by the loading screen intervals)
         static uint64_t plib, ppso; uint64_t lib_, pso_; mtl_create_stats(&lib_, &pso_);

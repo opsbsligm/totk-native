@@ -485,6 +485,14 @@ static int g_npc_pend, g_cappc_pend;
 static uint64_t g_pc_snapshot_live, g_pc_upload_retired;
 static pthread_mutex_t g_pc_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_pc_in_bytes, g_pc_back_bytes, g_pc_kept, g_pc_snap_bytes, g_pc_ns;   // the per-frame log line (g_pc_mu)
+static uint64_t g_pc_back_ns;   // retire 线程 pc_back 全部耗时（诊断，g_pc_mu）| retire thread pc_back total time (diagnostic, g_pc_mu)
+uint64_t mtl_pc_back_ns_take(void) {   // 诊断：取走并清零 retire 线程 pc_back 累计耗时 | Diagnostic: take and zero the retire thread pc_back cumulative time
+    pthread_mutex_lock(&g_pc_mu);
+    uint64_t v = g_pc_back_ns;
+    g_pc_back_ns = 0;
+    pthread_mutex_unlock(&g_pc_mu);
+    return v;
+}
 static void pc_pend_add(VkBuffer buf, uint64_t addr, uint64_t len) {
     pthread_mutex_lock(&g_pc_mu);
     for (int k = g_npc_pend - 1; k >= 0 && k >= g_npc_pend - 8; k--)   // written again in this submission
@@ -682,6 +690,7 @@ static void pc_sync_locked(uint64_t fence) {
 // the GPU's bytes put in are also put into the snapshots of later writes not back yet (from index k on): for those
 // they are what their GPU started from, not changes of the CPU.
 static void pc_back(const pool_ent *p, const pc_range *r, int k) {
+    uint64_t pb_t0 = runtime_now_ns();
     dm_guest_write_prepare((void *)(uintptr_t)r->lo, r->hi - r->lo);
     void *tok = nvn_dirty_gpu_write_begin((void *)(uintptr_t)r->lo, r->hi - r->lo);
     const uint8_t *c = p->cmap + (r->lo - p->base);
@@ -724,6 +733,7 @@ static void pc_back(const pool_ent *p, const pc_range *r, int k) {
         }
     }
     g_pc_back_bytes += n;
+    g_pc_back_ns += runtime_now_ns() - pb_t0;
 }
 // Retire thread, submission `fence` complete: its GPU writes from the copies into game memory (pc_back).
 static void pc_writeback(uint64_t fence) {
@@ -765,9 +775,9 @@ static void pool_copy_log(void) {
     if (!vkb_pool_copies()) return;
     pthread_mutex_lock(&g_pc_mu);
     VLOG("pool copies cumulative: in %.1f MiB, back %.1f MiB, observed kept CPU pages %llu, snapshots %.1f MiB (live %.1f); "
-         "sync %.1f ms (copy %.1f ms)", g_pc_in_bytes / 1048576.0, g_pc_back_bytes / 1048576.0,
+         "sync %.1f ms (copy %.1f ms, back %.1f ms)", g_pc_in_bytes / 1048576.0, g_pc_back_bytes / 1048576.0,
          (unsigned long long)g_pc_kept, g_pc_snap_bytes / 1048576.0, g_pc_snapshot_live / 1048576.0,
-         g_pc_ns / 1000000.0, g_pc_copy_ns / 1000000.0);
+         g_pc_ns / 1000000.0, g_pc_copy_ns / 1000000.0, g_pc_back_ns / 1000000.0);
     pthread_mutex_unlock(&g_pc_mu);
 }
 
