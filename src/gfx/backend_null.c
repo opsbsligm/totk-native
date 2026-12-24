@@ -49,7 +49,7 @@ uint64_t mtl_udc_saved_bytes(void) { return 0; }
 uint64_t mtl_upload_bytes(void) { return 0; }
 uint64_t mtl_upload_gpu_ns_take(void) { return 0; }
 uint64_t mtl_upload_ns_take(void) { return 0; }
-uint64_t mtl_pc_back_ns_take(void) { return 0; }
+__attribute__((weak)) uint64_t mtl_pc_back_ns_take(void) { return 0; }   // weak: backend_vk.c 真实现优先 | weak: backend_vk.c real implementation wins
 void mtl_upload_wait_stats(uint64_t *n, uint64_t *ns) { *n = *ns = 0; }
 void mtl_use_stats(uint64_t *call, uint64_t *skip) { *call = *skip = 0; }
 
