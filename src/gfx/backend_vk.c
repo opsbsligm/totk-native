@@ -1208,35 +1208,44 @@ static uint8_t *wbst_get(int slot, VkDeviceSize need, VkBuffer *buf) {   // the 
 // Retire thread, the submission complete: its copied-back ranges into game memory, but for pages the CPU wrote since.
 // These writes are the GPU's, not the CPU's (nvn_dirty_gpu_write_*): counted as the CPU's, a later submission's copy
 // back to the same range would find them newer than its copy and keep them in place of its own GPU writes.
+// The caller has already looked at the range's write watch (nvn_dirty_since / nvn_dirty_runs) and now writes the GPU's
+// bytes itself: the look happened, so no second one (a scan of the same pages, on the same global mutex) is made here.
+// The GPU's own writes are then published as explicit marks (nvn_dirty_mark_range, as pc_back does): a byte the CPU
+// wrote during the copy is newer than the GPU's work and wins, and the mark keeps the copy from taking it again.
 static void wb_put(uint64_t a, const uint8_t *src, uint64_t n) {
-    void *tok = nvn_dirty_gpu_write_begin((void *)(uintptr_t)a, n);
     memcpy((void *)(uintptr_t)a, src, n);
-    nvn_dirty_gpu_write_end(tok);
+    nvn_dirty_mark_range((const void *)(uintptr_t)a, n);
 }
 // Page [p, e) the CPU wrote since the copy was current: the GPU's bytes (gpu: its byte p) where game memory still holds
-// what a snapshot saw; 1 if a snapshot covered any of it.
+// what a snapshot saw; 1 if a snapshot covered any of it. The caller's look already happened, so no second scan is made
+// here; the GPU's bytes are published as explicit marks afterwards (nvn_dirty_mark_range, as pc_back does).
 static int wb_bytes(uint64_t p, uint64_t e, const uint8_t *gpu, const wb_snap_t *s, int ns) {
-    void *tok = NULL;
+    int covered = 0;
     for (int k = 0; k < ns; k++) {
         uint64_t lo = s[k].addr > p ? s[k].addr : p, hi = s[k].addr + s[k].len < e ? s[k].addr + s[k].len : e;
         if (lo >= hi) continue;
-        if (!tok) tok = nvn_dirty_gpu_write_begin((void *)(uintptr_t)p, e - p);
+        covered = 1;
         uint8_t *g = (uint8_t *)(uintptr_t)lo;
         const uint8_t *was = s[k].data + (lo - s[k].addr), *now = gpu + (lo - p);
         for (uint64_t b = 0; b < hi - lo; b++) if (g[b] == was[b]) g[b] = now[b];
     }
-    if (tok) nvn_dirty_gpu_write_end(tok);
-    return tok != NULL;
+    if (covered) nvn_dirty_mark_range((const void *)(uintptr_t)p, e - p);
+    return covered;
 }
 static void wb_merge(const uint64_t *r, int n, const uint8_t *src, const wb_snap_t *snaps, int nsnaps) {
     nvn_dirty_scan_who(NVN_SCAN_WHO_WB_MERGE);   // the retire thread: one location for the whole merge
     for (int k = 0; k < n; k++, r += 4) {
         uint64_t a = r[0], len = r[1], stamp = r[2];
         if (!nvn_dirty_since((const void *)(uintptr_t)a, len, stamp)) { wb_put(a, src + r[3], len); g_wb_pages += (len + 4095) / 4096; continue; }
-        for (uint64_t p = a; p < a + len;) {   // page by page
+        // The range's write watch is looked once (the scan above); its pages are then walked from the generations it
+        // gathered, instead of asking the watch again per page. The per-page loop used to pay two kernel scans per page
+        // (the look here and the forget-scan inside wb_put): the retire thread is outside every submission epoch, so
+        // nothing deduped them -- the 301-frame-periodic long frames of prof-log 20261223 were 341 PAGEMAP_SCAN calls
+        // on one global mutex per spike frame, where a typical frame asks 5.
+        uint64_t p = a;
+        while (p < a + len) {
             uint64_t e = ((p >> 12) + 1) << 12;
             if (e > a + len) e = a + len;
-            g_wb_pages++;
             if (nvn_dirty_since((const void *)(uintptr_t)p, e - p, stamp)) {
                 if (wb_bytes(p, e, src + r[3] + (p - a), snaps, nsnaps)) { g_wb_byte_pages++; p = e; continue; }
                 g_wb_kept_pages++;
@@ -1248,6 +1257,7 @@ static void wb_merge(const uint64_t *r, int n, const uint8_t *src, const wb_snap
             } else wb_put(p, src + r[3] + (p - a), e - p);
             p = e;
         }
+        g_wb_pages += (len + 4095) / 4096;
     }
 }
 static void shadow_writeback(VkCommandBuffer cb) {   // end of a submission: GPU writes to the slot's host memory
