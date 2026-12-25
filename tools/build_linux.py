@@ -253,7 +253,7 @@ def main():
              'rule cc_game',
              '  command = '+shlex.quote(cc)+' '+shlex.join(common)+' -mllvm -disable-cgp -std=gnu17 -MD -MF $out.d -c $in -o $out',
              '  depfile = $out.d', '  deps = gcc',
-             'rule link', '  command = '+shlex.quote(cxx)+' -fuse-ld=lld -rdynamic -o $out.new @$out.rsp '+shlex.join(flags+['-pthread', '-ldl', '-lm'])+' && mv -f $out.new $out',
+            'rule link', '  command = '+shlex.quote(cxx)+' -fuse-ld=lld -rdynamic -o $out.new @$out.rsp '+shlex.join(flags+['-pthread', '-ldl', '-lm']+(['-fprofile-generate'] if pgo_gen else []))+' && mv -f $out.new $out',
              '  rspfile = $out.rsp', '  rspfile_content = $in']
     if recovery:
         lines.extend(['rule cc_recovery',
