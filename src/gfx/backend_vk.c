@@ -53,11 +53,24 @@ static uint64_t gpu_ticks(void) { return runtime_now_ns() * 12 / 625; }   // the
 // host synchronization is unchanged; a long mutex wait is distinct from time
 // spent inside the driver. These do not measure GPU execution duration.
 static _Atomic uint64_t g_submit_lock_ns, g_submit_call_ns;
-int vkb_submit_timing(uint64_t *lock_ns, uint64_t *call_ns) {
+// 2026-12-25: mtl_sub_commit 的细粒度归因（P0 诊断）。@queue_api_ms 里除了驱动 vkQueueSubmit2 本身，
+// 还混着提交线程在 mtl_sub_commit 里的前置工作（镜像写回、影子写回、池同步/上传记录、EndCB）。
+// 下面把整段提交路径按自然步骤拆成累计纳秒，逐帧由 nvn-per-frame 取走（@sub_* 行），
+// 与 @sub_cpu_ms / @queue_api_ms 同一帧口径对账。这些都不测 GPU 执行时长。
+enum { SUB_PRE = 0, SUB_MIRROR, SUB_SHADOW, SUB_POOLSYNC, SUB_ENDCB, SUB_LOCK, SUB_CALL, SUB_COUNT };
+static _Atomic uint64_t g_submit_ns[SUB_COUNT];
+static _Atomic uint64_t g_submit_n[SUB_COUNT];   // 每帧提交次数（诊断：提交频率）
+int vkb_submit_timing(uint64_t *lock_ns, uint64_t *call_ns, uint64_t *step_ns, uint64_t *step_n) {
     if (atomic_load_explicit(&g_ok, memory_order_relaxed) != 1) return 0;
     *lock_ns = atomic_load_explicit(&g_submit_lock_ns, memory_order_relaxed);
     *call_ns = atomic_load_explicit(&g_submit_call_ns, memory_order_relaxed);
+    if (step_ns) for (int i = 0; i < SUB_COUNT; i++) step_ns[i] = atomic_load_explicit(&g_submit_ns[i], memory_order_relaxed);
+    if (step_n) for (int i = 0; i < SUB_COUNT; i++) step_n[i] = atomic_load_explicit(&g_submit_n[i], memory_order_relaxed);
     return 1;
+}
+void vkb_submit_step_add(int kind, uint64_t t0) {
+    atomic_fetch_add_explicit(&g_submit_ns[kind], runtime_now_ns() - t0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_submit_n[kind], 1, memory_order_relaxed);
 }
 static VkResult tracked_queue_submit(uint32_t count, const VkSubmitInfo2 *submits) {
     uint64_t begin = runtime_now_ns();
@@ -68,6 +81,8 @@ static VkResult tracked_queue_submit(uint32_t count, const VkSubmitInfo2 *submit
     vk_queue_unlock();
     atomic_fetch_add_explicit(&g_submit_lock_ns, held - begin, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_submit_call_ns, finished - held, memory_order_relaxed);
+    vkb_submit_step_add(SUB_LOCK, begin);
+    vkb_submit_step_add(SUB_CALL, held);
     return result;
 }
 
@@ -3307,9 +3322,14 @@ uint64_t mtl_sub_commit(void) {
     if (g_ok != 1) { run_posts(ops, n); free(ops); complete(fence); return fence; }
     pass_end_why(PE_SUBMIT);
     sub_long_check(fence);
+    uint64_t t_m0 = runtime_now_ns();   // 提交线程从 mtl_sub_commit 入口起的墙钟（@sub_pre_ms 用）
     VkCommandBuffer last = g_mt_nlist ? g_mt_list[g_mt_nlist - 1] : g_slots[g_cur].cb;
     vkb_mirrors_submit(last);   // written ranges back to game memory before the fence
+    vkb_submit_step_add(SUB_MIRROR, t_m0);
+    uint64_t t_m1 = runtime_now_ns();
     shadow_writeback(last);
+    vkb_submit_step_add(SUB_SHADOW, t_m1);
+    uint64_t t_m2 = runtime_now_ns();
     dead_tag(fence);
     gpu_time_end(g_cur, last);
     cmd_slot *s = &g_slots[g_cur];
@@ -3318,6 +3338,7 @@ uint64_t mtl_sub_commit(void) {
     if (g_mt_nlist) vk.vkEndCommandBuffer(last);
     VkCommandBufferSubmitInfo cbi[2 * MT_MAXCH + 4];
     uint64_t ts0 = runtime_now_ns();
+    vkb_submit_step_add(SUB_ENDCB, t_m2);   // 含 dead_tag / gpu_time_end / EndCB / cbi 组装
     VkCommandBuffer upload_cb = VK_NULL_HANDLE;
     if (vkb_pool_copies()) {
         pool_lock();
@@ -3325,6 +3346,7 @@ uint64_t mtl_sub_commit(void) {
         upload_cb = pc_record_ordered_uploads(fence);
         pool_unlock();
     }
+    vkb_submit_step_add(SUB_POOLSYNC, ts0);
     int ncbi = 0;
     if (upload_cb)
         cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = upload_cb};
@@ -3337,6 +3359,7 @@ uint64_t mtl_sub_commit(void) {
                         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig};
     VkResult r = tracked_queue_submit(1, &si);
     vkb_step_add(PK_SUBMIT, ts0);
+    vkb_submit_step_add(SUB_PRE, t_m0);   // 前置工作合计（镜像+影子+EndCB+池同步），与分段自洽
     if (r != VK_SUCCESS) { vk_check(r, "vkQueueSubmit2"); die("GPU submission failed"); }
     job *j = malloc(sizeof *j);
     if (!j) die("retire job");

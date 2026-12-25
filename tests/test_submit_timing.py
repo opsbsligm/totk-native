@@ -37,14 +37,17 @@ static VkResult VKAPI_CALL driver(VkQueue q,uint32_t n,const VkSubmitInfo2 *s,Vk
 '''
         main = r'''
 int main(void) {
- uint64_t lock=77,api=88;
- assert(!vkb_submit_timing(&lock,&api) && lock==77 && api==88);
+ uint64_t lock=77,api=88;uint64_t sn[7],sc[7];
+ assert(!vkb_submit_timing(&lock,&api,sn,sc) && lock==77 && api==88);
  g_ok=1;vkc.queue=(VkQueue)(uintptr_t)1;vk.vkQueueSubmit2=driver;
  assert(tracked_queue_submit(1,&submission)==VK_SUCCESS && !held);
- assert(vkb_submit_timing(&lock,&api) && lock==250 && api==550);
+ assert(vkb_submit_timing(&lock,&api,sn,sc) && lock==250 && api==550);
+ assert(sn[5]==250 && sc[5]==1 && sn[6]==550 && sc[6]==1);
  assert(tracked_queue_submit(1,&submission)==VK_ERROR_DEVICE_LOST && !held);
- assert(vkb_submit_timing(&lock,&api) && lock==300 && api==600 && calls==2);
- g_ok=0;assert(!vkb_submit_timing(&lock,&api));
+ assert(vkb_submit_timing(&lock,&api,sn,sc) && lock==300 && api==600 && calls==2);
+ assert(sn[5]==300 && sc[5]==2 && sn[6]==600 && sc[6]==2);
+ g_ok=0;assert(!vkb_submit_timing(&lock,&api,sn,sc));
+ assert(!vkb_submit_timing(&lock,&api,NULL,NULL));
  return 0;
 }
 '''
