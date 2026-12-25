@@ -18,7 +18,10 @@ extern int runtime_gyro_enabled(void);
 #include <stdlib.h>
 
 #include "host.h"
+
 #include "../vk/present.h"
+
+void pgo_flush(void);   // src/host/pgo.c: the PGO training build's final snapshot (no-op otherwise)
 
 static SDL_Window *window;
 static SDL_Gamepad *pad;
@@ -257,6 +260,7 @@ _Noreturn void window_loop(void) {
                 switch (e.type) {
                 case SDL_EVENT_QUIT:
                     fprintf(stderr, "[totk] window closed\n");
+                    pgo_flush();   // src/host/pgo.c: the last PGO training snapshot (no-op otherwise)
                     _Exit(0);
                 case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: {
                     if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
