@@ -30,6 +30,8 @@
 
 TOTK：新增呈现端 FSR 1 EASU＋RCAS，可调锐化 0–100；不支持的 Vulkan 能力或资源失败自动回退双线性。默认保留双线性，用户可选择 FSR。此处输出尺寸是窗口尺寸，不冒充游戏内部渲染分辨率。BOTW：保留真实 FSR1/SMAA/TAA，在控制栏补齐上采样质量和锐化入口；FSR3.1 仍遵循既有实验能力门禁。
 
+TOTK 内部分辨率档（2026-12-25）：控制栏「内部分辨率档」按游戏原生场景尺寸的 50–100% 渲染（`scene_scale` 持久化到 `control.ini`，启动时由 `boot.c` 注入 `TOTK_SCENE_SCALE`，显式环境变量与 `ultratears.cfg` 行优先），经 `tools/lifter/patches.py` 的 `drs_scale` 补丁替换场景尺寸控制器写死的 1.0。这是真正的内部渲染分辨率缩减（GPU 像素按平方下降），与呈现端 FSR 是两个独立环节：档位负责缩小场景，上采样负责放大到输出。保存后下次启动生效，游戏运行中不改变已缓存的缩放值。实机帧率收益与画面观感待 Deck 验收（`hardware_validated=false`）。
+
 Steam Deck 使用 AMD GPU，本轮没有 DLSS。FSR3/4、帧生成不能仅靠移植一个菜单开关获得；深度、运动向量、抖动及 HUD 分离必须接到对应渲染后端并验证后才开放。
 
 ### FSR4 / DLSS 评估更新（2026-11-15）
