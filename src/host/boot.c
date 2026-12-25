@@ -12,6 +12,8 @@
 #include <windows.h>
 #endif
 
+void pgo_start(void);   // src/host/pgo.c: the PGO training build's counters (no-op otherwise)
+
 static void loader_ready(Cpu *c) { (void)c; fprintf(stderr, "[totk] rtld callback: modules linked\n"); }
 
 static void module_inits(Cpu *c) {
@@ -119,6 +121,7 @@ int main(int argc, char **argv) {
     plat_init();
     plat_crash_handler_install();
     apply_control_scene_scale();
+    pgo_start();   // the PGO training build counts itself from here; other builds do nothing
     if (!g_window) {
 #ifdef _WIN32
         for (uint64_t a = GUEST_LO; a < GUEST_HI;) {   // what already occupies the window

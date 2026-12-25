@@ -36,7 +36,7 @@ def source_lists():
     return runtime + ['src/runtime/platform/linux.c', 'src/runtime/platform/linux_io.c',
                       'src/host/deck_motion_decode.c', 'src/host/deck_motion_linux.c',
                       'src/host/nd_totk_timing.c', 'src/host/native_camera.c',
-                      'src/host/diagnostics_linux.c'] + host + found['GFX'] + ['src/vk/fsr.c', 'src/host/native_atmosphere.c', 'src/host/native_amiibo.c', 'src/host/native_cheats.c', 'src/host/control_bar.cpp',
+                      'src/host/diagnostics_linux.c', 'src/host/pgo.c'] + host + found['GFX'] + ['src/vk/fsr.c', 'src/host/native_atmosphere.c', 'src/host/native_amiibo.c', 'src/host/native_cheats.c', 'src/host/control_bar.cpp',
         *['third_party/imgui/'+name for name in ('imgui.cpp','imgui_draw.cpp','imgui_tables.cpp','imgui_widgets.cpp','backends/imgui_impl_vulkan.cpp')]] + ['src/host/menu_confirm.c', 'src/gfx/vkb_image_pool.cpp', 'src/vk/probe_present.c']
 
 
@@ -171,6 +171,10 @@ def main():
     ap.add_argument('--code-mods', type=Path, help='Read-only ExeFS mods used by the checked AOT inputs')
     ap.add_argument('--jobs', type=int, default=1)
     ap.add_argument('--generate-only', action='store_true')
+    ap.add_argument('--pgo', choices=['gen', 'use'],
+                    help='gen: the PGO training build (the game code counts itself, src/host/pgo.c); '
+                         'use: the game code optimized by --profile (llvm-profdata merge of the training counts)')
+    ap.add_argument('--profile', help='--pgo use: the merged profile (llvm-profdata merge of the training counts)')
     args = ap.parse_args()
     if sys.platform != 'linux' or platform.machine().lower() not in ('x86_64', 'amd64'):
         ap.error('This build entry requires native Linux x86-64')
@@ -180,6 +184,13 @@ def main():
         ap.error('--compile-overrides requires --target game')
     if args.code_mods is not None and args.target != 'game':
         ap.error('--code-mods requires --target game')
+    if args.pgo is not None and args.target != 'game':
+        ap.error('--pgo requires --target game')
+    if args.pgo == 'use' and not (args.profile and Path(args.profile).is_file()):
+        ap.error('--pgo use needs --profile <merged .profdata>')
+    pgo_profile = None
+    if args.pgo == 'use':
+        pgo_profile = Path(args.profile).resolve()
     sources = [(ROOT/p).resolve() for p in source_lists()]
     generated = []
     generated_stamp = None
@@ -213,6 +224,21 @@ def main():
         includes.insert(0, '-I'+os.environ['ULTRS_VULKAN_INCLUDE'])
     common = ['-D_GNU_SOURCE', '-D_FILE_OFFSET_BITS=64', '-O1', '-gline-tables-only', '-fno-strict-aliasing',
               '-march=x86-64-v3', '-fPIC', '-pthread', *includes, *[x for x in flags if not x.startswith(('-l', '-L', '-Wl,'))]]
+    # PGO (absorbed from upstream kuraeow/ultratears tools/build_game.py, 2026-12-25): gen counts the game's own code
+    # with clang -fprofile-generate (src/host/pgo.c writes the counts); use optimizes the lifted functions by the merged
+    # profile. Functions the training never reached keep the optimization they have without a profile
+    # (-pgo-cold-func-opt=default). No .text.hot/.text.unlikely grouping (-profile-guided-section-prefix=false): the
+    # game's hot objects and ours interleave otherwise, which turned the virtual cores' async preemption off upstream.
+    # TOTK_PGO=0 (env): build without the profile even when a profile exists (A/B control).
+    pgo_gen = args.pgo == 'gen'
+    pgo_use = args.pgo == 'use' and os.environ.get('TOTK_PGO', '1') != '0'
+    if args.pgo == 'use' and not pgo_use:
+        print('PGO: off (TOTK_PGO=0)', flush=True)
+    pgo_flags = ' -mllvm -pgo-cold-func-opt=default -mllvm -profile-guided-section-prefix=false'
+    if pgo_gen:
+        common += ['-DULTRS_PGO_GEN', '-fprofile-generate']
+    if pgo_use:
+        common += [f'-fprofile-use={ninja_path(pgo_profile)}'] + shlex.split(pgo_flags)
     version_text = '#define ULTRS_VERSION "1.4.3-linux"\n#define ULTRS_COMMIT "' + revision(ROOT)[:12] + '"\n'
     version_header = out / 'version.h'
     if not version_header.exists() or version_header.read_text() != version_text:
@@ -273,7 +299,9 @@ def main():
     if not args.generate_only:
         from compiler_cache import prepare,complete,guest_abi
         from build_receipts import source_stamp
-        cache_inputs=dict(host=source_stamp(),guest=guest_abi(ROOT,[
+        # The compiler cache key must change when the PGO mode changes, or the objects of the other mode are reused.
+        cache_inputs=dict(host=source_stamp() + (':pgo-gen' if pgo_gen else ':pgo-use:'+str(pgo_profile) if pgo_use else ''),
+                          guest=guest_abi(ROOT,[
             'src/runtime/cpu.h','src/runtime/simd.h','src/runtime/simd_fp.h','src/host/nd_totk_timing.h']))
         state=prepare(out,cache_inputs,host_objects,guest_objects)
         if args.target == 'game':
