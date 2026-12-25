@@ -234,11 +234,22 @@ def main():
     pgo_use = args.pgo == 'use' and os.environ.get('TOTK_PGO', '1') != '0'
     if args.pgo == 'use' and not pgo_use:
         print('PGO: off (TOTK_PGO=0)', flush=True)
-    pgo_flags = ' -mllvm -pgo-cold-func-opt=default -mllvm -profile-guided-section-prefix=false'
+    # The toolchain image only carries clang 18, which lacks the newer -mllvm options above: probe each option with a
+    # compile-only test and drop the ones the compiler does not know (functions the training never reached then keep
+    # their optimization without a profile, the behavior -pgo-cold-func-opt=default would have given anyway).
+    def clang_supports(flag):
+        probe = subprocess.run([cc, '-c', '-x', 'c', '-', '-o', os.devnull, '-mllvm', flag],
+                               input='int x;\n', text=True, capture_output=True)
+        return probe.returncode == 0
+    pgo_flags = [flag for flag in ('-pgo-cold-func-opt=default', '-profile-guided-section-prefix=false')
+                 if clang_supports(flag)]
+    if pgo_use and len(pgo_flags) < 2:
+        print('PGO: dropped unsupported toolchain options (clang lacks them)', flush=True)
     if pgo_gen:
         common += ['-DULTRS_PGO_GEN', '-fprofile-generate']
     if pgo_use:
-        common += [f'-fprofile-use={ninja_path(pgo_profile)}'] + shlex.split(pgo_flags)
+        common += [f'-fprofile-use={ninja_path(pgo_profile)}']
+        common += [part for flag in pgo_flags for part in ('-mllvm', flag)]
     version_text = '#define ULTRS_VERSION "1.4.3-linux"\n#define ULTRS_COMMIT "' + revision(ROOT)[:12] + '"\n'
     version_header = out / 'version.h'
     if not version_header.exists() or version_header.read_text() != version_text:
