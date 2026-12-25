@@ -72,6 +72,12 @@ void vkb_submit_step_add(int kind, uint64_t t0) {
     atomic_fetch_add_explicit(&g_submit_ns[kind], runtime_now_ns() - t0, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_submit_n[kind], 1, memory_order_relaxed);
 }
+// 时长已知的步骤（如锁等待/驱动调用本体）显式累加，不再读时钟：既避免把后续 unlock 时间算进本步骤，
+// 也让故障注入测试的确定性时钟不必为步骤计时预留额外读数。
+void vkb_submit_step_add_ns(int kind, uint64_t ns) {
+    atomic_fetch_add_explicit(&g_submit_ns[kind], ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_submit_n[kind], 1, memory_order_relaxed);
+}
 static VkResult tracked_queue_submit(uint32_t count, const VkSubmitInfo2 *submits) {
     uint64_t begin = runtime_now_ns();
     vk_queue_lock();
@@ -81,8 +87,8 @@ static VkResult tracked_queue_submit(uint32_t count, const VkSubmitInfo2 *submit
     vk_queue_unlock();
     atomic_fetch_add_explicit(&g_submit_lock_ns, held - begin, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_submit_call_ns, finished - held, memory_order_relaxed);
-    vkb_submit_step_add(SUB_LOCK, begin);
-    vkb_submit_step_add(SUB_CALL, held);
+    vkb_submit_step_add_ns(SUB_LOCK, held - begin);
+    vkb_submit_step_add_ns(SUB_CALL, finished - held);
     return result;
 }
 
