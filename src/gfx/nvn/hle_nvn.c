@@ -2667,7 +2667,7 @@ static double g_pres_iv[TWIN]; static unsigned g_presn;   // 上屏间隔（ms�
 __attribute__((weak)) double dm_brightness_now(void) { return -1; }
 __attribute__((weak)) void dm_perf_present(double iv_ms) { (void)iv_ms; }   // 缺省（单测）；宿主 diag.c 的强定义：常开性能记录 perf.txt | Default (unit tests); strong definition in the host's diag.c: always-on performance record perf.txt
 uint64_t dm_nvn_sub_cpu_ns(void) { return atomic_load(&g_cum_sub_cpu_ns); }   // 提交（不含出图）累计 CPU 纳秒 | Cumulative CPU nanoseconds of submit (excluding present)
-extern int vkb_submit_timing(uint64_t *lock_ns, uint64_t *call_ns) __attribute__((weak));
+extern int vkb_submit_timing(uint64_t *lock_ns, uint64_t *call_ns, uint64_t *step_ns, uint64_t *step_n) __attribute__((weak));
 __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // 缺省（Mac）；iOS front_ios.m 覆盖   // 缺省（Mac）；iOS 前端 front_ios.m 的强定义覆盖它 | Default (Mac); overridden by iOS front_ios.m   // default (Mac); the strong definition in the iOS front end front_ios.m overrides it
 // 长帧日志的逐帧环（GPU 时间滞后 8 帧才有，所以先存后判）
 // Per-frame ring for the long-frame log (GPU time only arrives 8 frames late, so store first and judge later)
@@ -3136,12 +3136,25 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         trow(f, "@drawable_ms", mtl_drawable_ns_take() / 1e6);
         trow(f, "@sub_wall_ms", atomic_exchange(&g_sub_wall_ns, 0) / 1e6); trow(f, "@sub_cpu_ms", atomic_exchange(&g_sub_cpu_ns, 0) / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
         if (vkb_submit_timing) {
-            static uint64_t previous_lock, previous_call;
-            uint64_t lock_ns, call_ns;
-            if (vkb_submit_timing(&lock_ns, &call_ns)) {
+            // 2026-12-25: @queue_api_ms 细分归因（backend_vk.c SUB_*）。前置工作（镜像写回/影子写回/
+            // EndCB/池同步）与纯驱动调用（锁等待/Submit2 本体）分开累计，逐帧取差值写 TSV。
+            static uint64_t previous_lock, previous_call, previous_step[7], previous_n[7];
+            uint64_t lock_ns, call_ns, step_ns[7], step_n[7];
+            if (vkb_submit_timing(&lock_ns, &call_ns, step_ns, step_n)) {
                 trow(f, "@queue_lock_ms", (lock_ns - previous_lock) / 1e6);
                 trow(f, "@queue_api_ms", (call_ns - previous_call) / 1e6);
                 previous_lock = lock_ns; previous_call = call_ns;
+                static const char *const sub_step_names[7] = { "sub_pre", "sub_mirror", "sub_shadow", "sub_endcb",
+                                                               "sub_pool_sync", "sub_lock", "sub_call" };
+                for (int i = 0; i < 7; i++) {
+                    char key[32];
+                    snprintf(key, sizeof key, "@%s_ms", sub_step_names[i]);
+                    trow(f, key, (step_ns[i] - previous_step[i]) / 1e6);
+                    previous_step[i] = step_ns[i];
+                    snprintf(key, sizeof key, "@%s_n", sub_step_names[i]);
+                    trow(f, key, (double)(step_n[i] - previous_n[i]));
+                    previous_n[i] = step_n[i];
+                }
             }
         }
     } else atomic_store(&g_nvn_ns, 0);
