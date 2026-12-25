@@ -241,7 +241,7 @@ def main():
         probe = subprocess.run([cc, '-c', '-x', 'c', '-', '-o', os.devnull, '-mllvm', flag],
                                input='int x;\n', text=True, capture_output=True)
         return probe.returncode == 0
-    pgo_flags = [f for flag in ('-pgo-cold-func-opt=default', '-profile-guided-section-prefix=false')
+    pgo_flags = [flag for flag in ('-pgo-cold-func-opt=default', '-profile-guided-section-prefix=false')
                  if clang_supports(flag)]
     if pgo_use and len(pgo_flags) < 2:
         print('PGO: dropped unsupported toolchain options (clang lacks them)', flush=True)
