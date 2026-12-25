@@ -7,6 +7,7 @@
 
 #include "host.h"
 #include "version.h"   // build/version.h (tools/build_game.py, tools/version.py)
+#include "control_preferences.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -34,6 +35,28 @@ static bool g_window;
 __attribute__((constructor(101))) static void claim_guest_window(void) { g_window = plat_reserve_guest(GUEST_LO, GUEST_HI); }
 
 static void *game_main(void *unused);
+
+// The control bar's internal scene scale applies at the next launch: the guest caches
+// TOTK_SCENE_SCALE once (totk_scene_scale_bits), long after the bar's first draw could
+// react to it. Read the persisted value here, before anything can call the hook. An
+// explicit environment value (the launcher's export, an ultratears.cfg line) wins;
+// setenv below does not overwrite, matching that file's own semantics.
+static void apply_control_scene_scale(void) {
+    const char *data=getenv("XDG_CONFIG_HOME"), *home=getenv("HOME");
+    char folder[4096],path[4096];
+    if((!data || *data!='/') && (!home || *home!='/')) return;
+    int n=data && *data=='/' ? snprintf(folder,sizeof folder,"%s/totk-native",data) :
+        snprintf(folder,sizeof folder,"%s/.config/totk-native",home?home:".");
+    if(n<0 || (size_t)n>=sizeof folder) return;
+    n=snprintf(path,sizeof path,"%s/control.ini",folder);
+    if(n<0 || (size_t)n>=sizeof path) return;
+    int scale=100;
+    if(!nd_control_preferences_read_scene(path,&scale) || scale==100) return;
+    char value[8];
+    snprintf(value,sizeof value,"%.2f",(double)scale/100.0);
+    setenv("TOTK_SCENE_SCALE",value,0);
+    fprintf(stderr,"[totk] scene scale %s from control bar (applies at this launch)\n",value);
+}
 
 // The game's folder (tools/setup.py makes it: data\\, userdata\\, ultratears.cfg, UltraTears.exe) becomes the working
 // directory: the exe's folder, or its parent for build\\UltraTears.exe. Every path below is relative to it; the defaults
@@ -95,6 +118,7 @@ int main(int argc, char **argv) {
     const char *exefs = arg ? arg : default_exefs();
     plat_init();
     plat_crash_handler_install();
+    apply_control_scene_scale();
     if (!g_window) {
 #ifdef _WIN32
         for (uint64_t a = GUEST_LO; a < GUEST_HI;) {   // what already occupies the window
