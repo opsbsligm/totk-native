@@ -157,7 +157,7 @@ static uint32_t memory_type(uint32_t bits) {
 
 // Game commands recorded per frame: barriers with their image layout changes, and rendering begun by pass_begin.
 static PFN_vkCmdPipelineBarrier2 g_real_barrier;
-static vkb_cnt g_n_barriers, g_n_img_barriers, g_n_passes;
+static vkb_cnt g_n_barriers, g_n_img_barriers, g_n_passes, g_n_shadowskipped;
 enum { GAME_BARRIER_OFF, GAME_BARRIER_PROFILE, GAME_BARRIER_COALESCE };
 enum { GAME_BARRIER_UNKNOWN_MASK = 256 };
 static int g_game_barrier_mode;
@@ -336,6 +336,8 @@ static void backend_init(void) {
                 VLOG("texture suballocation: %s (%d)", r == VK_SUCCESS ? "on" : "initialization failed", (int)r);
             }
 #endif
+            g_shadow_throttle = shadow_throttle();
+            if (g_shadow_throttle) VLOG("shadow throttle: depth-only 720x720 passes redrawn every %d presents (TOTK_VK_SHADOW_THROTTLE)", g_shadow_throttle);
         }
         vkb_state_reset();
         VLOG("replayer %s", ok ? "on Vulkan" : "without a GPU: submissions complete at once");
@@ -2208,6 +2210,20 @@ static __thread int g_in_pass;
 static __thread uint32_t g_pass_fb;      // the current pass's feedback targets (vkb.h)
 static __thread VkExtent2D g_pass_extent;
 
+// Shadow-map throttle (TOTK_VK_SHADOW_THROTTLE, default off). The heaviest pass of a frame on Deck is the game's
+// depth-only shadow pass: 720x720, no colour targets, ~492 draws, 16 times a present, ~1.97 ms of GPU time a frame
+// (pass profile of presents 2673..2676, 2026-12-26). Its contents change slowly while the camera is still, so every
+// Nth present redraws it and the others reuse the previous contents: loadOp stays LOAD, the pass is simply not begun,
+// and its draws are suppressed like a conditional that evaluated to disabled. The first shadow pass of a frame always
+// draws (the game may switch shadow maps mid-frame), and a frame whose present count is not a multiple of N draws.
+static int g_shadow_throttle;    // 0 off, N>0 redraw every Nth present
+static __thread int g_shadow_off; // this pass is throttled: its draws and clears are skipped
+static int shadow_throttle(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("TOTK_VK_SHADOW_THROTTLE"); v = e && atoi(e) > 0 ? atoi(e) : 0; }
+    return v;
+}
+
 VkCommandBuffer vkb_cmd(void) { return t_cb ? t_cb : g_cur >= 0 ? g_slots[g_cur].cb : VK_NULL_HANDLE; }
 int vkb_slot(void) { return g_cur; }
 int vkb_slot_idle(int s) { return s != g_cur && s < g_nslots && g_slots[s].fence <= mtl_done(); }   // (vkb_ring_reclaim)
@@ -2511,6 +2527,17 @@ static int pass_begin(VkExtent2D bare, uint32_t fb) {
         if (ncolor || !bare.width || !bare.height) return 0;   // targets that cannot be attached: not drawn
         w = bare.width < vkc.props.limits.maxFramebufferWidth ? bare.width : vkc.props.limits.maxFramebufferWidth;
         h = bare.height < vkc.props.limits.maxFramebufferHeight ? bare.height : vkc.props.limits.maxFramebufferHeight;
+    }
+    // Shadow throttle: a depth-only pass of the shadow-map size is redrawn every Nth present (see shadow_throttle).
+    // The pass is not begun and its draws are suppressed; the depth image keeps its previous contents (loadOp LOAD).
+    g_shadow_off = 0;
+    if (g_shadow_throttle && !ncolor && depth.imageView && w == 720 && h == 720) {
+        uint64_t fr = atomic_load(&g_ticket);
+        if ((fr % (uint64_t)g_shadow_throttle) != 0) {
+            g_shadow_off = 1;
+            vkb_cnt_add(g_n_shadowskipped, 1);
+            return 1;
+        }
     }
     g_pass_extent = (VkExtent2D){w, h};
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = layers,
@@ -3016,6 +3043,12 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
                  (double)(passes - pp) / f, (double)(vkb_cnt_sum(g_n_barriers) - pb) / f,
                  (double)(vkb_cnt_sum(g_n_img_barriers) - pi) / f, (double)(g_parts - pparts) / f);
             pparts = g_parts;
+            if (g_shadow_throttle) {
+                static uint64_t pss;
+                uint64_t ss = vkb_cnt_sum(g_n_shadowskipped);
+                if (ss > pss) VLOG("per frame: shadow passes throttled %.1f (every %d presents)", (double)(ss - pss) / f, g_shadow_throttle);
+                pss = ss;
+            }
             static const char *const why[PE_COUNT] = {"other", "set targets", "game barrier", "buffer copy", "uniform update", "texture clear",
                 "end of submission", "after a storing draw", "snapshot", "sampled targets changed", "texture to prepare", "mirror", "dispatch", "texture copy", "pool copies"};
             static uint64_t prev[PE_COUNT];
@@ -3210,7 +3243,7 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
             keep_coverage = 1;
             break;
         case OP_DRAW: case OP_DRAW_IDX:
-            if (g_render_off) { vkb_cnt_add(g_cond_skipped, 1); rt_log(1); break; }
+            if (g_render_off || g_shadow_off) { vkb_cnt_add(g_cond_skipped, 1); rt_log(1); break; }
             if (g_ok == 1) vkb_draw(a, h.op == OP_DRAW_IDX);
             break;
         case OP_DISPATCH: if (g_ok == 1) vkb_dispatch(a); break;
