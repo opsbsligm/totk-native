@@ -53,6 +53,10 @@ static uint64_t gpu_ticks(void) { return runtime_now_ns() * 12 / 625; }   // the
 // host synchronization is unchanged; a long mutex wait is distinct from time
 // spent inside the driver. These do not measure GPU execution duration.
 static _Atomic uint64_t g_submit_lock_ns, g_submit_call_ns;
+// 归因实验（2026-12-22）：vkQueueSubmit2 驱动调用约 14 ms/帧，占帧时间约 42%。按本次提交携带的
+// command buffer 数分桶累计耗时，判断驱动成本是否随 cb 数增长（每帧约 2+2*chunks 个 cb，chunks 约 10.7）。
+// 每桶记次数与纳秒和；日志每帧输出均值。诊断用，不改提交行为。
+static _Atomic uint64_t g_sub_cb_n[17], g_sub_cb_ns[17];
 // 2026-12-25: mtl_sub_commit 的细粒度归因（P0 诊断）。@queue_api_ms 里除了驱动 vkQueueSubmit2 本身，
 // 还混着提交线程在 mtl_sub_commit 里的前置工作（镜像写回、影子写回、池同步/上传记录、EndCB）。
 // 下面把整段提交路径按自然步骤拆成累计纳秒，逐帧由 nvn-per-frame 取走（@sub_* 行），
@@ -100,6 +104,13 @@ static VkResult tracked_queue_submit(uint32_t count, const VkSubmitInfo2 *submit
     atomic_fetch_add_explicit(&g_submit_call_ns, finished - held, memory_order_relaxed);
     vkb_submit_step_add_ns(SUB_LOCK, held - begin);
     vkb_submit_step_add_ns(SUB_CALL, finished - held);
+    {   // cb 数分桶归因：0..15 各自一桶，16+ 归最后一桶
+        uint32_t ncb = 0;
+        for (uint32_t i = 0; i < count; i++) ncb += submits[i].commandBufferInfoCount;
+        int b = ncb < 16 ? (int)ncb : 16;
+        atomic_fetch_add_explicit(&g_sub_cb_n[b], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_sub_cb_ns[b], finished - held, memory_order_relaxed);
+    }
     return result;
 }
 
@@ -3038,6 +3049,17 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
                  (double)(vkb_step_ns[0] - ps[0]) / 1e6 / f, (double)(vkb_step_n[0] - psn[0]) / f, (double)(vkb_step_ns[1] - ps[1]) / 1e6 / f,
                  (double)(vkb_step_n[1] - psn[1]) / f, (double)(vkb_step_ns[2] - ps[2]) / 1e6 / f, (double)(vkb_step_n[2] - psn[2]) / f);
             for (int k = 0; k < PK_COUNT; k++) { ps[k] = vkb_step_ns[k]; psn[k] = vkb_step_n[k]; }
+            {   // cb 数分桶归因：每个有提交的桶打一行均值（诊断 vkQueueSubmit2 成本是否随 cb 数增长）
+                char buf[256]; int off = 0;
+                for (int b = 0; b < 17; b++) {
+                    uint64_t n = atomic_exchange_explicit(&g_sub_cb_n[b], 0, memory_order_relaxed);
+                    uint64_t ns = atomic_exchange_explicit(&g_sub_cb_ns[b], 0, memory_order_relaxed);
+                    if (!n) continue;
+                    off += snprintf(buf + off, sizeof buf - off, " cb%d %.2f ms x%llu", b * 1,
+                                    (double)ns / n / 1e6, (unsigned long long)n);
+                }
+                if (off) VLOG("per frame: submit cb buckets:%s", buf);
+            }
             {   // ASTC as BC7 (vkb_bc7.c)
                 static uint64_t ph, pmi, pe, pi, pens;
                 uint64_t h, mi, en, dr, ens; size_t q;
