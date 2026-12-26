@@ -2530,13 +2530,9 @@ static int pass_begin(VkExtent2D bare, uint32_t fb) {
     // Shadow throttle: a depth-only pass of the shadow-map size is redrawn every Nth present (see shadow_throttle).
     // The pass is not begun and its draws are suppressed; the depth image keeps its previous contents (loadOp LOAD).
     g_shadow_off = 0;
-    if (g_shadow_throttle && w == 720 && h == 720) {
-        static uint64_t seen720;
-        if (seen720++ < 40) VLOG("[shadow720] ncolor %d depth %s fb %#x fr %llu mod %llu", ncolor, depth.imageView ? "yes" : "no", fb,
-                                 (unsigned long long)atomic_load(&g_ticket),
-                                 (unsigned long long)(atomic_load(&g_ticket) % (uint64_t)g_shadow_throttle));
+    if (g_shadow_throttle && !ncolor && depth.imageView && w == 720 && h == 720) {
         uint64_t fr = atomic_load(&g_ticket);
-        if (!ncolor && depth.imageView && (fr % (uint64_t)g_shadow_throttle) != 0) {
+        if ((fr % (uint64_t)g_shadow_throttle) != 0) {
             g_shadow_off = 1;
             vkb_cnt_add(g_n_shadowskipped, 1);
             return 1;
