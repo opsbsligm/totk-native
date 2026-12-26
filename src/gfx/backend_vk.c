@@ -68,6 +68,9 @@ void mtl_sub_tag(const char *tag) { g_sub_tag = tag; }
 // instead of costing a second vkQueueSubmit2 per frame (see mtl_present). Single producer (the replay thread),
 // consumed by mtl_sub_commit on the same thread.
 static VkCommandBuffer g_shot_cb = VK_NULL_HANDLE;
+// Its own command pool: the slot pools are reset by mtl_sub_begin of the next frame, which would invalidate a
+// command buffer taken from one (vkQueueSubmit2 then failed with VK_ERROR_OUT_OF_DATE, 2026-12-27).
+static VkCommandPool g_shot_pool;
 int vkb_submit_timing(uint64_t *lock_ns, uint64_t *call_ns, uint64_t *step_ns, uint64_t *step_n) {
     if (atomic_load_explicit(&g_ok, memory_order_relaxed) != 1) return 0;
     *lock_ns = atomic_load_explicit(&g_submit_lock_ns, memory_order_relaxed);
@@ -2731,10 +2734,15 @@ void mtl_tex_release(tex_t *t) { vkb_tex_release(t); }
 // TOTK_SHOT=<present number>:<file.bmp>: saves that presented frame (development check of the picture).
 static VkBuffer g_shot_buf;
 static VkDeviceMemory g_shot_mem;
-static VkBuffer shot_record(VkCommandBuffer cb, uint64_t n, VkImage out, uint32_t w, uint32_t h) {
+// Whether this present is the screenshot the game asked for: the same test shot_record makes, lifted out so the
+// command buffer can be taken from the right pool before it is recorded.
+static int shot_at_matches(uint64_t n) {
     static long long at = -1;
     if (at == -1) { const char *e = getenv("TOTK_SHOT"); at = e ? atoll(e) : 0; }
-    if (at <= 0 || (uint64_t)at != n) return VK_NULL_HANDLE;
+    return at > 0 && (uint64_t)at == n;
+}
+static VkBuffer shot_record(VkCommandBuffer cb, uint64_t n, VkImage out, uint32_t w, uint32_t h) {
+    if (!shot_at_matches(n)) return VK_NULL_HANDLE;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)w * h * 4,
                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     if (!vk_check(vk.vkCreateBuffer(vkc.device, &bi, NULL, &g_shot_buf), "shot buffer")) return VK_NULL_HANDLE;
@@ -3103,7 +3111,24 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         return n;
     }
     mtl_sub_begin();
-    VkCommandBuffer cb = vkb_cmd();
+    // The screenshot frame records into the slot's own buffer and submits at once; every other frame records into
+    // the shot pool's buffer, which rides the next submission instead of the slot pool that mtl_sub_begin resets.
+    VkCommandBuffer cb;
+    if (shot_at_matches(n)) {
+        cb = vkb_cmd();
+    } else {
+        if (!g_shot_pool) {
+            VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                          .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT};
+            if (!vk_check(vk.vkCreateCommandPool(vkc.device, &pi, NULL, &g_shot_pool), "shot command pool")) die("shot pool");
+        }
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_shot_pool,
+                                          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        if (!vk_check(vk.vkAllocateCommandBuffers(vkc.device, &ai, &cb), "shot command buffer")) die("shot cb");
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        if (!vk_check(vk.vkBeginCommandBuffer(cb, &bi), "shot begin")) die("shot begin");
+    }
     int lum_sample = vkb_tex_lumbox_active(n);
     VkPipelineStageFlags2 image_reads = VK_PIPELINE_STAGE_2_BLIT_BIT;
     if (lum_sample) image_reads |= VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -3410,8 +3435,10 @@ uint64_t mtl_sub_commit(void) {
     int ncbi = 0;
     if (upload_cb)
         cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = upload_cb};
+    VkCommandBuffer shot_cb = VK_NULL_HANDLE;
     if (g_shot_cb) {   // the previous frame's output blit: after this frame's work, same queue, same signal
-        cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = g_shot_cb};
+        shot_cb = g_shot_cb;
+        cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = shot_cb};
         g_shot_cb = VK_NULL_HANDLE;
     }
     cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->cb};
@@ -3423,6 +3450,7 @@ uint64_t mtl_sub_commit(void) {
                         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig};
     VkResult r = tracked_queue_submit(1, &si);
     vkb_step_add(PK_SUBMIT, ts0);
+    if (shot_cb) vk.vkFreeCommandBuffers(vkc.device, g_shot_pool, 1, &shot_cb);   // queued: the pool may reclaim it
     vkb_submit_step_add(SUB_PRE, t_m0);   // 前置工作合计（镜像+影子+EndCB+池同步），与分段自洽
     if (r != VK_SUCCESS) { vk_check(r, "vkQueueSubmit2"); die("GPU submission failed"); }
     job *j = malloc(sizeof *j);
