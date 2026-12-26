@@ -2532,7 +2532,9 @@ static int pass_begin(VkExtent2D bare, uint32_t fb) {
     g_shadow_off = 0;
     if (g_shadow_throttle && w == 720 && h == 720) {
         static uint64_t seen720;
-        if (seen720++ < 40) VLOG("[shadow720] ncolor %d depth %s fb %#x", ncolor, depth.imageView ? "yes" : "no", fb);
+        if (seen720++ < 40) VLOG("[shadow720] ncolor %d depth %s fb %#x fr %llu mod %llu", ncolor, depth.imageView ? "yes" : "no", fb,
+                                 (unsigned long long)atomic_load(&g_ticket),
+                                 (unsigned long long)(atomic_load(&g_ticket) % (uint64_t)g_shadow_throttle));
         uint64_t fr = atomic_load(&g_ticket);
         if (!ncolor && depth.imageView && (fr % (uint64_t)g_shadow_throttle) != 0) {
             g_shadow_off = 1;
