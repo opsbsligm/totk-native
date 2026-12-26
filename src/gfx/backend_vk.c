@@ -64,6 +64,10 @@ static _Atomic uint64_t g_submit_n[SUB_COUNT];   // 每帧提交次数（诊断�
 // callers just before they commit and cleared by mtl_sub_commit. Only read on the committing thread.
 static const char *g_sub_tag;
 void mtl_sub_tag(const char *tag) { g_sub_tag = tag; }
+// The output blit recorded by mtl_present after the frame's own submission: it rides the next submission's tail
+// instead of costing a second vkQueueSubmit2 per frame (see mtl_present). Single producer (the replay thread),
+// consumed by mtl_sub_commit on the same thread.
+static VkCommandBuffer g_shot_cb = VK_NULL_HANDLE;
 int vkb_submit_timing(uint64_t *lock_ns, uint64_t *call_ns, uint64_t *step_ns, uint64_t *step_n) {
     if (atomic_load_explicit(&g_ok, memory_order_relaxed) != 1) return 0;
     *lock_ns = atomic_load_explicit(&g_submit_lock_ns, memory_order_relaxed);
@@ -3137,9 +3141,17 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     vk.vkCmdPipelineBarrier2(cb, &di);
     VkBuffer shot = shot_record(cb, n, out, im->width, im->height);
-    mtl_sub_tag("shot"); uint64_t fence = mtl_sub_commit();
-    if (shot) shot_write(fence, im->width, im->height);
-    vkp_out_ready(slot, g_timeline, fence, crop, n, lum_sample);
+    if (shot) {   // the screenshot path: a submission of its own, then the blocking write
+        mtl_sub_tag("shot"); uint64_t fence = mtl_sub_commit();
+        shot_write(fence, im->width, im->height);
+        vkp_out_ready(slot, g_timeline, fence, crop, n, lum_sample);
+    } else {
+        // The picture is already in the output image; the frame's own submission carries the blit. The pending
+        // command buffer joins the next submission's tail (mtl_sub_commit), so a frame costs one vkQueueSubmit2
+        // instead of two: the second one measured ~14 ms of driver time on the Deck (2026-12-27).
+        vk.vkEndCommandBuffer(cb);
+        g_shot_cb = cb;
+    }
     return n;
 }
 
@@ -3398,6 +3410,10 @@ uint64_t mtl_sub_commit(void) {
     int ncbi = 0;
     if (upload_cb)
         cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = upload_cb};
+    if (g_shot_cb) {   // the previous frame's output blit: after this frame's work, same queue, same signal
+        cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = g_shot_cb};
+        g_shot_cb = VK_NULL_HANDLE;
+    }
     cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->cb};
     for (int i = 0; i < g_mt_nlist; i++)
         cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = g_mt_list[i]};
