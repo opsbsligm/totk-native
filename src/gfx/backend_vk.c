@@ -3355,7 +3355,7 @@ uint64_t mtl_sub_commit(void) {
     uint64_t fence = ++g_fence;
     // One-off attribution: when TOTK_VK_SUBTAG is set, log which call site submitted this frame's work so the
     // per-frame submit count can be tied to a source (the second vkQueueSubmit2 of a frame is the P0 target).
-    static int subtag;
+    static int subtag = -1;
     if (subtag < 0) { const char *e = getenv("TOTK_VK_SUBTAG"); subtag = e && *e ? 1 : 0; }
     if (subtag) VLOG("sub commit #%llu from %s", (unsigned long long)fence, g_sub_tag ? g_sub_tag : "?");
     g_sub_tag = NULL;
