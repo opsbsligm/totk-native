@@ -308,6 +308,19 @@ static void memory_log(void) {
     pool_copy_log();
 }
 
+// Shadow-map throttle (TOTK_VK_SHADOW_THROTTLE, default off). The heaviest pass of a frame on Deck is the game's
+// depth-only shadow pass: 720x720, no colour targets, ~492 draws, 16 times a present, ~1.97 ms of GPU time a frame
+// (pass profile of presents 2673..2676, 2026-12-26). Its contents change slowly while the camera is still, so every
+// Nth present redraws it and the others reuse the previous contents: loadOp stays LOAD, the pass is simply not begun,
+// and its draws are suppressed like a conditional that evaluated to disabled. The first shadow pass of a frame always
+// draws (the game may switch shadow maps mid-frame), and a frame whose present count is not a multiple of N draws.
+static int g_shadow_throttle;    // 0 off, N>0 redraw every Nth present
+static __thread int g_shadow_off; // this pass is throttled: its draws and clears are skipped
+static int shadow_throttle(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("TOTK_VK_SHADOW_THROTTLE"); v = e && atoi(e) > 0 ? atoi(e) : 0; }
+    return v;
+}
 static void backend_init(void) {
     if (g_ok >= 0) return;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2209,20 +2222,6 @@ static _Atomic uint64_t g_ticket;   // presents so far
 static __thread int g_in_pass;
 static __thread uint32_t g_pass_fb;      // the current pass's feedback targets (vkb.h)
 static __thread VkExtent2D g_pass_extent;
-
-// Shadow-map throttle (TOTK_VK_SHADOW_THROTTLE, default off). The heaviest pass of a frame on Deck is the game's
-// depth-only shadow pass: 720x720, no colour targets, ~492 draws, 16 times a present, ~1.97 ms of GPU time a frame
-// (pass profile of presents 2673..2676, 2026-12-26). Its contents change slowly while the camera is still, so every
-// Nth present redraws it and the others reuse the previous contents: loadOp stays LOAD, the pass is simply not begun,
-// and its draws are suppressed like a conditional that evaluated to disabled. The first shadow pass of a frame always
-// draws (the game may switch shadow maps mid-frame), and a frame whose present count is not a multiple of N draws.
-static int g_shadow_throttle;    // 0 off, N>0 redraw every Nth present
-static __thread int g_shadow_off; // this pass is throttled: its draws and clears are skipped
-static int shadow_throttle(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("TOTK_VK_SHADOW_THROTTLE"); v = e && atoi(e) > 0 ? atoi(e) : 0; }
-    return v;
-}
 
 VkCommandBuffer vkb_cmd(void) { return t_cb ? t_cb : g_cur >= 0 ? g_slots[g_cur].cb : VK_NULL_HANDLE; }
 int vkb_slot(void) { return g_cur; }
