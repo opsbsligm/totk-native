@@ -2356,7 +2356,7 @@ static void submit_exec(int n, const uint64_t *h, void *ucap) {
         else {
             for (int i = 0; i < n; i++) { mtl_exec_rest((const uint64_t *)h + i + 1, n - i - 1); mtl_exec((const uint8_t *)h[i]); }
             mtl_exec_rest(NULL, 0);
-            mtl_sub_commit();
+            mtl_sub_tag("hle"); mtl_sub_commit();
         }
     }
     atomic_fetch_sub(&dm_submit_busy, 1);

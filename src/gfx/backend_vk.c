@@ -60,6 +60,10 @@ static _Atomic uint64_t g_submit_lock_ns, g_submit_call_ns;
 enum { SUB_PRE = 0, SUB_MIRROR, SUB_SHADOW, SUB_POOLSYNC, SUB_ENDCB, SUB_LOCK, SUB_CALL, SUB_COUNT };
 static _Atomic uint64_t g_submit_ns[SUB_COUNT];
 static _Atomic uint64_t g_submit_n[SUB_COUNT];   // 每帧提交次数（诊断：提交频率）
+// One-off submit attribution (TOTK_VK_SUBTAG): the call site label of the current mtl_sub_commit, set by the
+// callers just before they commit and cleared by mtl_sub_commit. Only read on the committing thread.
+static const char *g_sub_tag;
+void mtl_sub_tag(const char *tag) { g_sub_tag = tag; }
 int vkb_submit_timing(uint64_t *lock_ns, uint64_t *call_ns, uint64_t *step_ns, uint64_t *step_n) {
     if (atomic_load_explicit(&g_ok, memory_order_relaxed) != 1) return 0;
     *lock_ns = atomic_load_explicit(&g_submit_lock_ns, memory_order_relaxed);
@@ -2866,7 +2870,7 @@ static void vcheck_run(void) {
             used += (r->len + 15) & ~15ull;
         }
         pool_unlock();
-        mtl_wait(mtl_sub_commit(), UINT64_MAX);
+        mtl_sub_tag("write-watch"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
         for (int i = 0; i < n; i++) {
             const uint8_t *g = (const uint8_t *)(uintptr_t)it[i].r.addr, *c = map + it[i].at;
             uint64_t diff = 0, first = 0;
@@ -3133,7 +3137,7 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     vk.vkCmdPipelineBarrier2(cb, &di);
     VkBuffer shot = shot_record(cb, n, out, im->width, im->height);
-    uint64_t fence = mtl_sub_commit();
+    mtl_sub_tag("shot"); uint64_t fence = mtl_sub_commit();
     if (shot) shot_write(fence, im->width, im->height);
     vkp_out_ready(slot, g_timeline, fence, crop, n, lum_sample);
     return n;
@@ -3154,7 +3158,7 @@ static void split_if_due(void) {
     uint64_t n = vkb_draw_count();
     if (n < g_part_draws) g_part_draws = n;
     if (n - g_part_draws < (uint64_t)every) return;
-    mtl_sub_commit();
+    mtl_sub_tag("split"); mtl_sub_commit();
     mtl_sub_begin();
     g_part_draws = n;
     g_parts++;
@@ -3349,6 +3353,12 @@ static VkCommandBuffer pc_record_ordered_uploads(uint64_t fence) {
 
 uint64_t mtl_sub_commit(void) {
     uint64_t fence = ++g_fence;
+    // One-off attribution: when TOTK_VK_SUBTAG is set, log which call site submitted this frame's work so the
+    // per-frame submit count can be tied to a source (the second vkQueueSubmit2 of a frame is the P0 target).
+    static int subtag;
+    if (subtag < 0) { const char *e = getenv("TOTK_VK_SUBTAG"); subtag = e && *e ? 1 : 0; }
+    if (subtag) VLOG("sub commit #%llu from %s", (unsigned long long)fence, g_sub_tag ? g_sub_tag : "?");
+    g_sub_tag = NULL;
     post_op *ops = NULL;
     if (g_npost) {
         ops = malloc((size_t)g_npost * sizeof *ops);
@@ -3781,7 +3791,7 @@ void vkb_mt_submit(const uint64_t *h, int n) {   // after mtl_sub_begin and the 
         g_mt_list[g_mt_nlist++] = g_ch[k].cb;
     }
     g_mt_list[g_mt_nlist++] = wp_get(g_cur, VKB_MAXREC);   // the end
-    mtl_sub_commit();
+    mtl_sub_tag("frame"); mtl_sub_commit();
     g_mt_nlist = 0;
     wall_ns += runtime_now_ns() - t0;
     subs++; chunks += (uint64_t)g_nch;
