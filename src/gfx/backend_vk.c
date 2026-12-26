@@ -60,6 +60,17 @@ static _Atomic uint64_t g_submit_lock_ns, g_submit_call_ns;
 enum { SUB_PRE = 0, SUB_MIRROR, SUB_SHADOW, SUB_POOLSYNC, SUB_ENDCB, SUB_LOCK, SUB_CALL, SUB_COUNT };
 static _Atomic uint64_t g_submit_ns[SUB_COUNT];
 static _Atomic uint64_t g_submit_n[SUB_COUNT];   // 每帧提交次数（诊断：提交频率）
+// One-off submit attribution (TOTK_VK_SUBTAG): the call site label of the current mtl_sub_commit, set by the
+// callers just before they commit and cleared by mtl_sub_commit. Only read on the committing thread.
+static const char *g_sub_tag;
+void mtl_sub_tag(const char *tag) { g_sub_tag = tag; }
+// The output blit recorded by mtl_present after the frame's own submission: it rides the next submission's tail
+// instead of costing a second vkQueueSubmit2 per frame (see mtl_present). Single producer (the replay thread),
+// consumed by mtl_sub_commit on the same thread.
+static VkCommandBuffer g_shot_cb = VK_NULL_HANDLE;
+// Its own command pool: the slot pools are reset by mtl_sub_begin of the next frame, which would invalidate a
+// command buffer taken from one (vkQueueSubmit2 then failed with VK_ERROR_OUT_OF_DATE, 2026-12-27).
+static VkCommandPool g_shot_pool;
 int vkb_submit_timing(uint64_t *lock_ns, uint64_t *call_ns, uint64_t *step_ns, uint64_t *step_n) {
     if (atomic_load_explicit(&g_ok, memory_order_relaxed) != 1) return 0;
     *lock_ns = atomic_load_explicit(&g_submit_lock_ns, memory_order_relaxed);
@@ -157,7 +168,7 @@ static uint32_t memory_type(uint32_t bits) {
 
 // Game commands recorded per frame: barriers with their image layout changes, and rendering begun by pass_begin.
 static PFN_vkCmdPipelineBarrier2 g_real_barrier;
-static vkb_cnt g_n_barriers, g_n_img_barriers, g_n_passes;
+static vkb_cnt g_n_barriers, g_n_img_barriers, g_n_passes, g_n_shadowskipped;
 enum { GAME_BARRIER_OFF, GAME_BARRIER_PROFILE, GAME_BARRIER_COALESCE };
 enum { GAME_BARRIER_UNKNOWN_MASK = 256 };
 static int g_game_barrier_mode;
@@ -308,6 +319,19 @@ static void memory_log(void) {
     pool_copy_log();
 }
 
+// Shadow-map throttle (TOTK_VK_SHADOW_THROTTLE, default off). The heaviest pass of a frame on Deck is the game's
+// depth-only shadow pass: 720x720, no colour targets, ~492 draws, 16 times a present, ~1.97 ms of GPU time a frame
+// (pass profile of presents 2673..2676, 2026-12-26). Its contents change slowly while the camera is still, so every
+// Nth present redraws it and the others reuse the previous contents: loadOp stays LOAD, the pass is simply not begun,
+// and its draws are suppressed like a conditional that evaluated to disabled. The first shadow pass of a frame always
+// draws (the game may switch shadow maps mid-frame), and a frame whose present count is not a multiple of N draws.
+static int g_shadow_throttle;    // 0 off, N>0 redraw every Nth present
+static __thread int g_shadow_off; // this pass is throttled: its draws and clears are skipped
+static int shadow_throttle(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("TOTK_VK_SHADOW_THROTTLE"); v = e && atoi(e) > 0 ? atoi(e) : 0; }
+    return v;
+}
 static void backend_init(void) {
     if (g_ok >= 0) return;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -336,6 +360,8 @@ static void backend_init(void) {
                 VLOG("texture suballocation: %s (%d)", r == VK_SUCCESS ? "on" : "initialization failed", (int)r);
             }
 #endif
+            g_shadow_throttle = shadow_throttle();
+            if (g_shadow_throttle) VLOG("shadow throttle: depth-only 720x720 passes redrawn every %d presents (TOTK_VK_SHADOW_THROTTLE)", g_shadow_throttle);
         }
         vkb_state_reset();
         VLOG("replayer %s", ok ? "on Vulkan" : "without a GPU: submissions complete at once");
@@ -2512,6 +2538,17 @@ static int pass_begin(VkExtent2D bare, uint32_t fb) {
         w = bare.width < vkc.props.limits.maxFramebufferWidth ? bare.width : vkc.props.limits.maxFramebufferWidth;
         h = bare.height < vkc.props.limits.maxFramebufferHeight ? bare.height : vkc.props.limits.maxFramebufferHeight;
     }
+    // Shadow throttle: a depth-only pass of the shadow-map size is redrawn every Nth present (see shadow_throttle).
+    // The pass is not begun and its draws are suppressed; the depth image keeps its previous contents (loadOp LOAD).
+    g_shadow_off = 0;
+    if (g_shadow_throttle && !ncolor && depth.imageView && w == 720 && h == 720) {
+        uint64_t fr = atomic_load(&g_ticket);
+        if ((fr % (uint64_t)g_shadow_throttle) != 0) {
+            g_shadow_off = 1;
+            vkb_cnt_add(g_n_shadowskipped, 1);
+            return 1;
+        }
+    }
     g_pass_extent = (VkExtent2D){w, h};
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = layers,
         .colorAttachmentCount = (uint32_t)ncolor, .pColorAttachments = color,
@@ -2697,10 +2734,15 @@ void mtl_tex_release(tex_t *t) { vkb_tex_release(t); }
 // TOTK_SHOT=<present number>:<file.bmp>: saves that presented frame (development check of the picture).
 static VkBuffer g_shot_buf;
 static VkDeviceMemory g_shot_mem;
-static VkBuffer shot_record(VkCommandBuffer cb, uint64_t n, VkImage out, uint32_t w, uint32_t h) {
+// Whether this present is the screenshot the game asked for: the same test shot_record makes, lifted out so the
+// command buffer can be taken from the right pool before it is recorded.
+static int shot_at_matches(uint64_t n) {
     static long long at = -1;
     if (at == -1) { const char *e = getenv("TOTK_SHOT"); at = e ? atoll(e) : 0; }
-    if (at <= 0 || (uint64_t)at != n) return VK_NULL_HANDLE;
+    return at > 0 && (uint64_t)at == n;
+}
+static VkBuffer shot_record(VkCommandBuffer cb, uint64_t n, VkImage out, uint32_t w, uint32_t h) {
+    if (!shot_at_matches(n)) return VK_NULL_HANDLE;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)w * h * 4,
                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     if (!vk_check(vk.vkCreateBuffer(vkc.device, &bi, NULL, &g_shot_buf), "shot buffer")) return VK_NULL_HANDLE;
@@ -2840,7 +2882,7 @@ static void vcheck_run(void) {
             used += (r->len + 15) & ~15ull;
         }
         pool_unlock();
-        mtl_wait(mtl_sub_commit(), UINT64_MAX);
+        mtl_sub_tag("write-watch"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
         for (int i = 0; i < n; i++) {
             const uint8_t *g = (const uint8_t *)(uintptr_t)it[i].r.addr, *c = map + it[i].at;
             uint64_t diff = 0, first = 0;
@@ -3016,6 +3058,12 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
                  (double)(passes - pp) / f, (double)(vkb_cnt_sum(g_n_barriers) - pb) / f,
                  (double)(vkb_cnt_sum(g_n_img_barriers) - pi) / f, (double)(g_parts - pparts) / f);
             pparts = g_parts;
+            if (g_shadow_throttle) {
+                static uint64_t pss;
+                uint64_t ss = vkb_cnt_sum(g_n_shadowskipped);
+                if (ss > pss) VLOG("per frame: shadow passes throttled %.1f (every %d presents)", (double)(ss - pss) / f, g_shadow_throttle);
+                pss = ss;
+            }
             static const char *const why[PE_COUNT] = {"other", "set targets", "game barrier", "buffer copy", "uniform update", "texture clear",
                 "end of submission", "after a storing draw", "snapshot", "sampled targets changed", "texture to prepare", "mirror", "dispatch", "texture copy", "pool copies"};
             static uint64_t prev[PE_COUNT];
@@ -3063,7 +3111,24 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
         return n;
     }
     mtl_sub_begin();
-    VkCommandBuffer cb = vkb_cmd();
+    // The screenshot frame records into the slot's own buffer and submits at once; every other frame records into
+    // the shot pool's buffer, which rides the next submission instead of the slot pool that mtl_sub_begin resets.
+    VkCommandBuffer cb;
+    if (shot_at_matches(n)) {
+        cb = vkb_cmd();
+    } else {
+        if (!g_shot_pool) {
+            VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                          .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT};
+            if (!vk_check(vk.vkCreateCommandPool(vkc.device, &pi, NULL, &g_shot_pool), "shot command pool")) die("shot pool");
+        }
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_shot_pool,
+                                          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        if (!vk_check(vk.vkAllocateCommandBuffers(vkc.device, &ai, &cb), "shot command buffer")) die("shot cb");
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        if (!vk_check(vk.vkBeginCommandBuffer(cb, &bi), "shot begin")) die("shot begin");
+    }
     int lum_sample = vkb_tex_lumbox_active(n);
     VkPipelineStageFlags2 image_reads = VK_PIPELINE_STAGE_2_BLIT_BIT;
     if (lum_sample) image_reads |= VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -3101,9 +3166,17 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     vk.vkCmdPipelineBarrier2(cb, &di);
     VkBuffer shot = shot_record(cb, n, out, im->width, im->height);
-    uint64_t fence = mtl_sub_commit();
-    if (shot) shot_write(fence, im->width, im->height);
-    vkp_out_ready(slot, g_timeline, fence, crop, n, lum_sample);
+    if (shot) {   // the screenshot path: a submission of its own, then the blocking write
+        mtl_sub_tag("shot"); uint64_t fence = mtl_sub_commit();
+        shot_write(fence, im->width, im->height);
+        vkp_out_ready(slot, g_timeline, fence, crop, n, lum_sample);
+    } else {
+        // The picture is already in the output image; the frame's own submission carries the blit. The pending
+        // command buffer joins the next submission's tail (mtl_sub_commit), so a frame costs one vkQueueSubmit2
+        // instead of two: the second one measured ~14 ms of driver time on the Deck (2026-12-27).
+        vk.vkEndCommandBuffer(cb);
+        g_shot_cb = cb;
+    }
     return n;
 }
 
@@ -3122,7 +3195,7 @@ static void split_if_due(void) {
     uint64_t n = vkb_draw_count();
     if (n < g_part_draws) g_part_draws = n;
     if (n - g_part_draws < (uint64_t)every) return;
-    mtl_sub_commit();
+    mtl_sub_tag("split"); mtl_sub_commit();
     mtl_sub_begin();
     g_part_draws = n;
     g_parts++;
@@ -3210,7 +3283,7 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
             keep_coverage = 1;
             break;
         case OP_DRAW: case OP_DRAW_IDX:
-            if (g_render_off) { vkb_cnt_add(g_cond_skipped, 1); rt_log(1); break; }
+            if (g_render_off || g_shadow_off) { vkb_cnt_add(g_cond_skipped, 1); rt_log(1); break; }
             if (g_ok == 1) vkb_draw(a, h.op == OP_DRAW_IDX);
             break;
         case OP_DISPATCH: if (g_ok == 1) vkb_dispatch(a); break;
@@ -3317,6 +3390,12 @@ static VkCommandBuffer pc_record_ordered_uploads(uint64_t fence) {
 
 uint64_t mtl_sub_commit(void) {
     uint64_t fence = ++g_fence;
+    // One-off attribution: when TOTK_VK_SUBTAG is set, log which call site submitted this frame's work so the
+    // per-frame submit count can be tied to a source (the second vkQueueSubmit2 of a frame is the P0 target).
+    static int subtag = -1;
+    if (subtag < 0) { const char *e = getenv("TOTK_VK_SUBTAG"); subtag = e && *e ? 1 : 0; }
+    if (subtag) VLOG("sub commit #%llu from %s", (unsigned long long)fence, g_sub_tag ? g_sub_tag : "?");
+    g_sub_tag = NULL;
     post_op *ops = NULL;
     if (g_npost) {
         ops = malloc((size_t)g_npost * sizeof *ops);
@@ -3356,6 +3435,12 @@ uint64_t mtl_sub_commit(void) {
     int ncbi = 0;
     if (upload_cb)
         cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = upload_cb};
+    VkCommandBuffer shot_cb = VK_NULL_HANDLE;
+    if (g_shot_cb) {   // the previous frame's output blit: after this frame's work, same queue, same signal
+        shot_cb = g_shot_cb;
+        cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = shot_cb};
+        g_shot_cb = VK_NULL_HANDLE;
+    }
     cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->cb};
     for (int i = 0; i < g_mt_nlist; i++)
         cbi[ncbi++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = g_mt_list[i]};
@@ -3365,6 +3450,7 @@ uint64_t mtl_sub_commit(void) {
                         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig};
     VkResult r = tracked_queue_submit(1, &si);
     vkb_step_add(PK_SUBMIT, ts0);
+    if (shot_cb) vk.vkFreeCommandBuffers(vkc.device, g_shot_pool, 1, &shot_cb);   // queued: the pool may reclaim it
     vkb_submit_step_add(SUB_PRE, t_m0);   // 前置工作合计（镜像+影子+EndCB+池同步），与分段自洽
     if (r != VK_SUCCESS) { vk_check(r, "vkQueueSubmit2"); die("GPU submission failed"); }
     job *j = malloc(sizeof *j);
@@ -3749,7 +3835,7 @@ void vkb_mt_submit(const uint64_t *h, int n) {   // after mtl_sub_begin and the 
         g_mt_list[g_mt_nlist++] = g_ch[k].cb;
     }
     g_mt_list[g_mt_nlist++] = wp_get(g_cur, VKB_MAXREC);   // the end
-    mtl_sub_commit();
+    mtl_sub_tag("frame"); mtl_sub_commit();
     g_mt_nlist = 0;
     wall_ns += runtime_now_ns() - t0;
     subs++; chunks += (uint64_t)g_nch;

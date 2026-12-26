@@ -1485,7 +1485,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, is3d ? 0 : layer0 + (uint32_t)r->zoffset, is3d ? 1 : nz},
             .imageOffset = {r->xoffset, r->yoffset, is3d ? r->zoffset : 0}, .imageExtent = {(uint32_t)r->width, (uint32_t)r->height, is3d ? nz : 1}};
         vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, 1, &c);
-        mtl_wait(mtl_sub_commit(), UINT64_MAX);
+        mtl_sub_tag("tex-dump-z"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
         for (uint32_t z = 0; z < nz; z++)
             for (uint32_t y = 0; y < by; y++) memcpy(dst + z * img + y * row, px + ((size_t)z * by + y) * wb, wb);
         return;
@@ -1611,7 +1611,7 @@ void mtl_write_texels_image(const tex_t *t, unsigned level, unsigned layer0, con
             .imageOffset = {r->xoffset, r->yoffset, is3d ? r->zoffset : 0}, .imageExtent = {(uint32_t)r->width, (uint32_t)r->height, is3d ? nz : 1}};
         vkb_checkpoint("write texels", NULL, NULL);
         vk.vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-        mtl_wait(mtl_sub_commit(), UINT64_MAX);
+        mtl_sub_tag("tex-write"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
     }
     static int calls;
     if (calls++ < 8) VLOG("WriteTexels: texture %llu format %#x level %u region %dx%dx%d at %d,%d,%d%s", (unsigned long long)t->serial,
@@ -1914,7 +1914,7 @@ static void texlog(uint64_t present) {
             mtl_sub_begin();
             uint32_t bpp;
             uint8_t *px = dump_copy(vkb_cmd(), im, layer, &bpp);
-            mtl_wait(mtl_sub_commit(), UINT64_MAX);
+            mtl_sub_tag("texlog"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
             if (!px) continue;
             double s = 0, ch[4] = {0};
             uint32_t np = im->width * im->height, below1[4] = {0};
@@ -2118,7 +2118,7 @@ void vkb_tex_lumlog(const tex_t *t, uint64_t present) {
     mtl_sub_begin();
     uint32_t bpp;
     uint8_t *px = dump_copy(vkb_cmd(), im, 0, &bpp);
-    mtl_wait(mtl_sub_commit(), UINT64_MAX);
+    mtl_sub_tag("dump"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
     if (!px || bpp != 4) return;
     double sum[3] = {0}, low = 0;   // low: the lower half (the ground on the island; clouds there when it is missing)
     for (uint32_t p = 0; p < im->width * im->height; p += 7)
@@ -2367,7 +2367,7 @@ void vkb_tex_writeback_frame(void) {
                                .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
         VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
         vk.vkCmdPipelineBarrier2(cb, &dep);
-        uint64_t f = mtl_sub_commit();
+        mtl_sub_tag("wb"); uint64_t f = mtl_sub_commit();
         if (f != fence) {   // (one thread commits: never) the jobs wait for the fence they really have
             vkb_lock(&g_mu, LK_IMAGES);
             for (int i = first; i < g_nwbj; i++) if (g_wbj[i].fence == fence) g_wbj[i].fence = f;
@@ -2412,7 +2412,7 @@ void vkb_tex_rtlog_frame(void) {
         it[n++] = (item){im, px, bytes};
     }
     pthread_mutex_unlock(&g_mu);
-    mtl_wait(mtl_sub_commit(), UINT64_MAX);
+    mtl_sub_tag("cmp"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
     for (int i = 0; i < n; i++) {
         uint64_t nz = 0;
         for (uint64_t k = 0; k < it[i].n; k++) nz += it[i].px[k] != 0;
@@ -2500,7 +2500,7 @@ void vkb_tex_vcheck_run(void) {
         jobs[n++] = (job){im, px, pitch, by, layers, (uint32_t)bpb, gw};
     }
     pthread_mutex_unlock(&g_mu);
-    mtl_wait(mtl_sub_commit(), UINT64_MAX);
+    mtl_sub_tag("gw"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
     int bad = 0, cpu = 0, said = 0, gwdiff = 0, ngw = 0;
     for (int i = 0; i < n; i++) {
         vkb_image *im = jobs[i].im;
@@ -2891,7 +2891,7 @@ void vkb_tex_dump(const char *dir) {   // NULL dir: the luminance lines only, no
         if (budget <= 0) { skipped = 1; break; }   // reported below, so a short window is not read as a clean frame
     }
     pthread_mutex_unlock(&g_mu);
-    mtl_wait(mtl_sub_commit(), UINT64_MAX);
+    mtl_sub_tag("dir"); mtl_wait(mtl_sub_commit(), UINT64_MAX);
     if (dir) {
         _mkdir(dir);   // one level: the parent must exist
         for (int k = 0; k < n; k++) dump_save(dir, "", jobs[k].im, jobs[k].px, jobs[k].bpp);
