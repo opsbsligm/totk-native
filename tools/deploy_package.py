@@ -125,7 +125,14 @@ def install(package, root, release_id, reference=None):
     temporary = root / ('current.' + str(os.getpid()))
     os.symlink('releases/' + release_id, temporary)
     os.replace(temporary, link)
-    (root / 'previous').write_text((previous or '') + '\n')
+    # previous is a symlink (the deploy script reads it with readlink), not a text
+    # marker; write_text on a symlink target fails with EISDIR once the link exists.
+    # A first install has no prior release, so no marker is created at all.
+    if previous is not None:
+        marker = root / 'previous'
+        temporary = root / ('previous.' + str(os.getpid()))
+        os.symlink(previous, temporary)
+        os.replace(temporary, marker)
     return target, previous, counts
 
 
@@ -133,9 +140,9 @@ def rollback(root):
     """Point current back at the previous release, recording where it was."""
     root = Path(root)
     marker = root / 'previous'
-    if not marker.is_file():
+    if not marker.is_symlink():
         raise ValueError('No previous-release marker under ' + str(root))
-    name = marker.read_text().strip()
+    name = os.readlink(marker)
     candidate = root / name if name else None
     if candidate is None or not candidate.is_dir() or not (candidate / MANIFEST).is_file():
         raise ValueError('Previous release is gone: ' + name)
@@ -144,7 +151,9 @@ def rollback(root):
     temporary = root / ('current.' + str(os.getpid()))
     os.symlink(name, temporary)
     os.replace(temporary, link)
-    marker.write_text(left + '\n')
+    temporary = root / ('previous.' + str(os.getpid()))
+    os.symlink(left, temporary)
+    os.replace(temporary, marker)
     return candidate, left
 
 
