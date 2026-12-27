@@ -62,7 +62,7 @@ class DeployPackage(unittest.TestCase):
         self.assertEqual((counts['linked'], counts['moved']), (0, 3))
         self.assertTrue((target / 'data/romfs.bin').is_file())
         self.assertFalse(package.exists(), 'the package must be consumed, not copied')
-        self.assertEqual((self.root / 'previous').read_text().strip(), '')
+        self.assertEqual(os.readlink(self.root / 'previous'), '')
 
     def test_unchanged_game_data_is_hardlinked_from_the_release_being_replaced(self):
         deploy.install(self.package(), self.root, 'r1')
