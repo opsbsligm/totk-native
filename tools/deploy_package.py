@@ -127,10 +127,12 @@ def install(package, root, release_id, reference=None):
     os.replace(temporary, link)
     # previous is a symlink (the deploy script reads it with readlink), not a text
     # marker; write_text on a symlink target fails with EISDIR once the link exists.
-    marker = root / 'previous'
-    temporary = root / ('previous.' + str(os.getpid()))
-    os.symlink(previous or '', temporary)
-    os.replace(temporary, marker)
+    # A first install has no prior release, so no marker is created at all.
+    if previous is not None:
+        marker = root / 'previous'
+        temporary = root / ('previous.' + str(os.getpid()))
+        os.symlink(previous, temporary)
+        os.replace(temporary, marker)
     return target, previous, counts
 
 
