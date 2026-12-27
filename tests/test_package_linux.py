@@ -1,5 +1,6 @@
 """Read-only inputs and staging identity must survive private packaging failures."""
 from pathlib import Path
+import os
 import stat
 import sys
 import tempfile
@@ -9,6 +10,28 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 import package_linux as package
 
+
+
+class PruneSupersededPackages(unittest.TestCase):
+    def test_keeps_newest_two_and_removes_only_plain_package_dirs(self):
+        import time
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
+            root = Path(folder); work = root / 'work'; work.mkdir()
+            names = ['package-old1', 'package-old2', 'package-keep1', 'package-keep2']
+            for name in names:
+                d = work / name; d.mkdir(); (d / 'f.txt').write_bytes(b'x')
+                os.utime(d, (time.time() - len(names) * 60, time.time() - len(names) * 60))
+                time.sleep(0.01)
+            (work / 'package.new').symlink_to(work / 'package-old1')
+            (work / 'notes.txt').write_bytes(b'not a package')
+            removed = package.prune_superseded_packages(work, keep=2)
+            self.assertEqual(sorted(removed), ['package-old1', 'package-old2'])
+            self.assertFalse((work / 'package-old1').exists())
+            self.assertFalse((work / 'package-old2').exists())
+            self.assertTrue((work / 'package-keep1' / 'f.txt').is_file())
+            self.assertTrue((work / 'package-keep2' / 'f.txt').is_file())
+            self.assertTrue((work / 'notes.txt').is_file())
+            (work / 'package.new').unlink()
 
 class PackageDirectories(unittest.TestCase):
     def test_readonly_source_is_unchanged_and_output_allows_append_and_cleanup(self):

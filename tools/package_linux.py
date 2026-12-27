@@ -49,6 +49,32 @@ def discard_staging(staging, identity):
     return True
 
 
+def prune_superseded_packages(work, keep):
+    """Keep the newest packages plus `keep` retained ones; remove the rest.
+
+    Each successful package run must not strand another full private game
+    tree: after the rename to `package`, older `package*` directories are
+    superseded and are removed, except the newest `keep` directories by mtime.
+    Only plain directories named package* are eligible; staging, symlinks and
+    files are never touched.
+    """
+    candidates = []
+    for path in work.iterdir():
+        if not path.name.startswith('package') or path.is_symlink():
+            continue
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        candidates.append((info.st_mtime, path))
+    candidates.sort(reverse=True)
+    removed = []
+    for _, path in candidates[keep:]:
+        writable_output_directories(path)
+        shutil.rmtree(path)
+        removed.append(path.name)
+    return removed
+
+
 def copy_tree(source, dest):
     if source.is_symlink():
         raise ValueError('Private package inputs must not contain symlinks: ' + str(source))
@@ -170,6 +196,9 @@ def main():
         verify(work, 'code', inputs=phase_inputs(final_context))
         verify(work, 'assets', inputs=phase_inputs(final_context))
         staging.rename(target)
+        removed = prune_superseded_packages(work, keep=2)
+        for name in removed:
+            print('Pruned superseded package: ' + name, flush=True)
         print('Private package ready: ' + str(target))
     except BaseException:
         # The original inputs/build outputs remain authoritative. A failed copy
