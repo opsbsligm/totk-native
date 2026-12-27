@@ -55,8 +55,10 @@ static void apply_control_scene_scale(void) {
     // Default 70: the Deck measured a real GPU saving at 0.7 (frame p50 28.9 vs 30.9 ms,
     // GPU p50 21.7 vs 23.5-24.6 ms, 2026-12-27) and FSR upscales the output back. A fresh
     // install with no control.ini line gets this preset; the bar still offers 100..50.
-    int scale=70;
+    // The reader reports -1 when the file has no scene_scale line, so the default applies.
+    int scale=-1;
     if(!nd_control_preferences_read_scene(path,&scale)) scale=70;
+    if(scale<0) scale=70;
     if(scale==100) return;
     char value[8];
     snprintf(value,sizeof value,"%.2f",(double)scale/100.0);

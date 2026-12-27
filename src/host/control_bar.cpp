@@ -315,6 +315,7 @@ static void preferences(bool save) {
         int a,rate,enabled,up,sharp;
         int perf=0,an=0,fov=100,scale=70;
         if(nd_control_preferences_read_camera(path,&a,&rate,&enabled,&up,&sharp,&perf,&an,&fov,&scale)) {
+            if(scale<0) scale=70;   // no scene_scale line: the launch default applies
             anchor=a; fps=rate; gyro=enabled!=0;nd_fsr_configure(up,sharp); perf_mode=perf; aniso_setting=an; scene_scale=scale;
             nd_totk_camera_configure(fov);
             runtime_hid_feedback_flag("gyro",gyro);
