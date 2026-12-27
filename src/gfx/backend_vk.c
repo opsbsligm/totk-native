@@ -53,6 +53,10 @@ static uint64_t gpu_ticks(void) { return runtime_now_ns() * 12 / 625; }   // the
 // host synchronization is unchanged; a long mutex wait is distinct from time
 // spent inside the driver. These do not measure GPU execution duration.
 static _Atomic uint64_t g_submit_lock_ns, g_submit_call_ns;
+// 归因实验（2026-12-22）：vkQueueSubmit2 驱动调用约 14 ms/帧，占帧时间约 42%。按本次提交携带的
+// command buffer 数分桶累计耗时，判断驱动成本是否随 cb 数增长（每帧约 2+2*chunks 个 cb，chunks 约 10.7）。
+// 每桶记次数与纳秒和；日志每帧输出均值。诊断用，不改提交行为。
+static _Atomic uint64_t g_sub_cb_n[17], g_sub_cb_ns[17];
 // 2026-12-25: mtl_sub_commit 的细粒度归因（P0 诊断）。@queue_api_ms 里除了驱动 vkQueueSubmit2 本身，
 // 还混着提交线程在 mtl_sub_commit 里的前置工作（镜像写回、影子写回、池同步/上传记录、EndCB）。
 // 下面把整段提交路径按自然步骤拆成累计纳秒，逐帧由 nvn-per-frame 取走（@sub_* 行），
@@ -100,6 +104,13 @@ static VkResult tracked_queue_submit(uint32_t count, const VkSubmitInfo2 *submit
     atomic_fetch_add_explicit(&g_submit_call_ns, finished - held, memory_order_relaxed);
     vkb_submit_step_add_ns(SUB_LOCK, held - begin);
     vkb_submit_step_add_ns(SUB_CALL, finished - held);
+    {   // cb 数分桶归因：0..15 各自一桶，16+ 归最后一桶
+        uint32_t ncb = 0;
+        for (uint32_t i = 0; i < count; i++) ncb += submits[i].commandBufferInfoCount;
+        int b = ncb < 16 ? (int)ncb : 16;
+        atomic_fetch_add_explicit(&g_sub_cb_n[b], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_sub_cb_ns[b], finished - held, memory_order_relaxed);
+    }
     return result;
 }
 
@@ -173,6 +184,7 @@ enum { GAME_BARRIER_OFF, GAME_BARRIER_PROFILE, GAME_BARRIER_COALESCE };
 enum { GAME_BARRIER_UNKNOWN_MASK = 256 };
 static int g_game_barrier_mode;
 static vkb_cnt g_game_barrier_masks[GAME_BARRIER_UNKNOWN_MASK + 1];
+static int g_barrier_narrow;   // TOTK_VK_BARRIER_NARROW: invalidation bits get a narrower barrier
 static vkb_cnt g_game_barrier_covered;
 static _Atomic uint64_t g_timing_passes, g_timing_draws;
 static uint64_t g_parts;
@@ -2095,6 +2107,25 @@ static void full_barrier(VkCommandBuffer cb) {
     vk.vkCmdPipelineBarrier2(cb, &di);
 }
 
+// A guest barrier's mask says what the game wants ordered: ORDER_* bits order draws against each other,
+// INVALIDATE_TEXTURE/SHADER/TEXTURE_DESCRIPTOR/ZCULL invalidate caches. Today every mask gets the same global
+// barrier. With TOTK_VK_BARRIER_NARROW=1 the invalidation bits get a narrower barrier: the writes before the
+// barrier only need to be visible to the stages that read the invalidated caches, not to all commands. The
+// ORDER_* bits still order the draws themselves, so they keep the global barrier.
+static void narrow_barrier(VkCommandBuffer cb, uint32_t mask) {
+    VkPipelineStageFlags2 dst = 0;
+    if (mask & 0x10) dst |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;   // INVALIDATE_TEXTURE
+    if (mask & 0x20) dst |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;    // INVALIDATE_SHADER
+    if (mask & 0x40) dst |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;     // INVALIDATE_TEXTURE_DESCRIPTOR
+    if (mask & 0x80) dst |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;   // INVALIDATE_ZCULL
+    if (!dst) dst = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = dst,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT};
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vk.vkCmdPipelineBarrier2(cb, &di);
+}
+
 // TOTK_WATCH=<address>:<bytes>: GPU-side writes into that range (buffer copies, inline uniform updates) are logged too.
 static int watched(uint64_t dst, uint64_t n) {
     static uint64_t lo, hi;
@@ -3038,6 +3069,17 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
                  (double)(vkb_step_ns[0] - ps[0]) / 1e6 / f, (double)(vkb_step_n[0] - psn[0]) / f, (double)(vkb_step_ns[1] - ps[1]) / 1e6 / f,
                  (double)(vkb_step_n[1] - psn[1]) / f, (double)(vkb_step_ns[2] - ps[2]) / 1e6 / f, (double)(vkb_step_n[2] - psn[2]) / f);
             for (int k = 0; k < PK_COUNT; k++) { ps[k] = vkb_step_ns[k]; psn[k] = vkb_step_n[k]; }
+            {   // cb 数分桶归因：每个有提交的桶打一行均值（诊断 vkQueueSubmit2 成本是否随 cb 数增长）
+                char buf[256]; int off = 0;
+                for (int b = 0; b < 17; b++) {
+                    uint64_t n = atomic_exchange_explicit(&g_sub_cb_n[b], 0, memory_order_relaxed);
+                    uint64_t ns = atomic_exchange_explicit(&g_sub_cb_ns[b], 0, memory_order_relaxed);
+                    if (!n) continue;
+                    off += snprintf(buf + off, sizeof buf - off, " cb%d %.2f ms x%llu", b * 1,
+                                    (double)ns / n / 1e6, (unsigned long long)n);
+                }
+                if (off) VLOG("per frame: submit cb buckets:%s", buf);
+            }
             {   // ASTC as BC7 (vkb_bc7.c)
                 static uint64_t ph, pmi, pe, pi, pens;
                 uint64_t h, mi, en, dr, ens; size_t q;
@@ -3290,15 +3332,18 @@ static int exec_ops(const uint8_t *p, int depth, int mode, int hidx, const mt_ch
         case OP_BARRIER:
             if (g_ok == 1) {
                 pass_end_why(PE_BARRIER);
+                uint32_t mask;
+                memcpy(&mask, a, sizeof mask);
                 if (g_game_barrier_mode) {
-                    uint32_t mask;
-                    memcpy(&mask, a, sizeof mask);
                     vkb_cnt_add(g_game_barrier_masks[mask < GAME_BARRIER_UNKNOWN_MASK ? mask : GAME_BARRIER_UNKNOWN_MASK], 1);
                     if (barrier_covers) vkb_cnt_add(g_game_barrier_covered, 1);
                 }
                 // Today every guest mask uses the same global Vulkan barrier. Two such barriers with no device
                 // commands between them cover the same earlier writes and later accesses.
-                if (g_game_barrier_mode != GAME_BARRIER_COALESCE || !barrier_covers) full_barrier(vkb_cmd());
+                if (g_game_barrier_mode != GAME_BARRIER_COALESCE || !barrier_covers) {
+                    if (g_barrier_narrow) narrow_barrier(vkb_cmd(), mask);
+                    else full_barrier(vkb_cmd());
+                }
                 barrier_covers = 1;
                 keep_coverage = 1;
             }
@@ -3496,8 +3541,11 @@ uint64_t mtl_sub_commit(void) {
 // submission's 14 ms while the other threads waited) is cut inside: the chunk ends its pass and the next one begins it
 // again with LOAD (every pass loads its targets), after the barrier between chunks. Depth-only passes (the shadow maps,
 // ~1100 draws) are not cut: with them cut the sun's shadows went missing in one autotest of two (2026-10-27, not
-// understood yet).
+// understood yet). A pass without colour targets but with a depth target (a storage-write pass: no targets to load) is
+// cut at the same threshold when TOTK_VK_SPLIT_NOCOLOR=1, so its long chunks come apart too; the depth-only case above
+// stays uncut until the 2026-10-27 shadow loss is understood.
 enum { MT_DRAWS = 400, MT_SPLIT = 500 };
+static int g_mt_split_nocolor;   // TOTK_VK_SPLIT_NOCOLOR: also cut segments without colour targets (not depth-only)
 struct mt_chunk {
     int h0, h1; const uint8_t *p0, *p1;   // its first command, and the one after its last (h1 == the handle count: the end)
     uint64_t seq;                         // the position before its first command
@@ -3547,6 +3595,10 @@ int vkb_mt_on(void) {
         n = e && *e ? atoi(e) : cpus >= 8 ? 4 : cpus >= 4 ? 2 : 1;
         if (n > VKB_MAXREC) n = VKB_MAXREC;
         if (n < 1) n = 1;
+        const char *sn = getenv("TOTK_VK_SPLIT_NOCOLOR");
+        g_mt_split_nocolor = sn && *sn && strcmp(sn, "0") != 0;
+        const char *bn = getenv("TOTK_VK_BARRIER_NARROW");
+        g_barrier_narrow = bn && *bn && strcmp(bn, "0") != 0;
         // The pass profile keeps its timestamps per thread (pp_begin) and measures the frame as the game plays it; the
         // others follow the recording in order. Measured on the Deck: with the profile in this list every case ran at
         // 19.5 FPS and 45 ms of CPU submit against 31 FPS and 22 ms without it, so the profile of the passes was taken
@@ -3713,7 +3765,8 @@ static void chunk_close(int hidx, const uint8_t *p) {   // the open chunk ends b
 static int walk_op(const uint8_t *p, int hidx) {   // before a command at depth 0: a new chunk at a render target change
     op_hdr h;
     memcpy(&h, p, sizeof h);
-    int split = (h.op == OP_DRAW || h.op == OP_DRAW_IDX) && g_mt_draws >= MT_SPLIT && g_rt.n > 0;   // inside a pass with colour targets
+    int nocolor = g_mt_split_nocolor && (g_rt.n <= 0 || (g_rt.n < 0 && g_rt.depth));
+    int split = (h.op == OP_DRAW || h.op == OP_DRAW_IDX) && g_mt_draws >= MT_SPLIT && (g_rt.n > 0 || nocolor);   // inside a pass, with colour targets or a non-depth-only segment
     if (((h.op == OP_SET_RT && g_mt_draws >= MT_DRAWS) || split) && g_nch < MT_MAXCH - 1) {
         chunk_close(hidx, p);
         chunk_open(hidx, p);
