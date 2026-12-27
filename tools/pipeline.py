@@ -40,7 +40,7 @@ def runtime(work, jobs):
     tool(work, 'runtime', 'build_linux.py', '--target', 'runtime', '--out', work / 'runtime', '--jobs', jobs)
 
 
-def code(work, dump, jobs, mods=None):
+def code(work, dump, jobs, mods=None, pgo_options=()):
     data = work / 'data'
     data.mkdir(exist_ok=True)
     options = ['--code-mods', mods] if mods is not None else []
@@ -53,7 +53,7 @@ def code(work, dump, jobs, mods=None):
     else:
         print('Reusing generated C after full input, lifter and output hash verification', flush=True)
     tool(work, 'game', 'build_linux.py', '--target', 'game', '--exefs', dump / 'exefs',
-         '--generated', data / 'generated', '--out', work / 'game', '--jobs', jobs, *options)
+         '--generated', data / 'generated', '--out', work / 'game', '--jobs', jobs, *options, *pgo_options)
     return verify_generated_inputs(data/'generated', dump/'exefs', mods)[1] if mods is not None else None
 
 
@@ -89,6 +89,10 @@ def main():
     p.add_argument('--jobs', type=int, choices=(1, 2, 3, 4), default=2)
     p.add_argument('--stage', choices=('code', 'assets', 'package', 'all'), default='all')
     p.add_argument('--code-mods', type=Path)
+    p.add_argument('--pgo', choices=('gen', 'use'),
+                   help='code stage: the PGO mode passed through to build_linux.py')
+    p.add_argument('--profile', type=Path,
+                   help='code stage --pgo use: the merged profile passed to build_linux.py')
     p.add_argument('--dump', type=Path, default=Path('/input'),
                    help='Checked 1.4.3 inputs (exefs, fonts, romfs); a release data/ directory qualifies')
     a = p.parse_args()
@@ -97,6 +101,15 @@ def main():
         a.dump = a.dump.resolve()
         if not a.dump.is_dir():
             raise SystemExit('Input directory is not a directory: ' + str(a.dump))
+    pgo_options = ()
+    if a.pgo is not None:
+        if a.stage not in ('code', 'all'):
+            p.error('--pgo requires the code or all stage')
+        pgo_options = ['--pgo', a.pgo]
+        if a.pgo == 'use':
+            if a.profile is None or not a.profile.is_file():
+                p.error('--pgo use needs --profile <merged .profdata>')
+            pgo_options += ['--profile', str(a.profile.resolve())]
     a.work.mkdir(parents=True, exist_ok=True, mode=0o700)
     from build_environment import prepare
     os.environ.update(prepare(a.work))
@@ -118,7 +131,7 @@ def main():
     receipt.unlink(missing_ok=True)
     if a.stage in ('code', 'all'):
         (a.work / 'code-receipt.json').unlink(missing_ok=True)
-        context = code(a.work, dump, a.jobs, a.code_mods)
+        context = code(a.work, dump, a.jobs, a.code_mods, pgo_options)
         from static_mods import phase_inputs
         publish(a.work, 'code', [a.work / 'game', a.work / 'data/generated'], before, inputs=phase_inputs(context))
     if a.stage in ('assets', 'all'):
