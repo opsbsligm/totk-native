@@ -3518,8 +3518,11 @@ uint64_t mtl_sub_commit(void) {
 // submission's 14 ms while the other threads waited) is cut inside: the chunk ends its pass and the next one begins it
 // again with LOAD (every pass loads its targets), after the barrier between chunks. Depth-only passes (the shadow maps,
 // ~1100 draws) are not cut: with them cut the sun's shadows went missing in one autotest of two (2026-10-27, not
-// understood yet).
+// understood yet). A pass without colour targets but with a depth target (a storage-write pass: no targets to load) is
+// cut at the same threshold when TOTK_VK_SPLIT_NOCOLOR=1, so its long chunks come apart too; the depth-only case above
+// stays uncut until the 2026-10-27 shadow loss is understood.
 enum { MT_DRAWS = 400, MT_SPLIT = 500 };
+static int g_mt_split_nocolor;   // TOTK_VK_SPLIT_NOCOLOR: also cut segments without colour targets (not depth-only)
 struct mt_chunk {
     int h0, h1; const uint8_t *p0, *p1;   // its first command, and the one after its last (h1 == the handle count: the end)
     uint64_t seq;                         // the position before its first command
@@ -3569,6 +3572,8 @@ int vkb_mt_on(void) {
         n = e && *e ? atoi(e) : cpus >= 8 ? 4 : cpus >= 4 ? 2 : 1;
         if (n > VKB_MAXREC) n = VKB_MAXREC;
         if (n < 1) n = 1;
+        const char *sn = getenv("TOTK_VK_SPLIT_NOCOLOR");
+        g_mt_split_nocolor = sn && *sn && strcmp(sn, "0") != 0;
         // The pass profile keeps its timestamps per thread (pp_begin) and measures the frame as the game plays it; the
         // others follow the recording in order. Measured on the Deck: with the profile in this list every case ran at
         // 19.5 FPS and 45 ms of CPU submit against 31 FPS and 22 ms without it, so the profile of the passes was taken
@@ -3735,7 +3740,8 @@ static void chunk_close(int hidx, const uint8_t *p) {   // the open chunk ends b
 static int walk_op(const uint8_t *p, int hidx) {   // before a command at depth 0: a new chunk at a render target change
     op_hdr h;
     memcpy(&h, p, sizeof h);
-    int split = (h.op == OP_DRAW || h.op == OP_DRAW_IDX) && g_mt_draws >= MT_SPLIT && g_rt.n > 0;   // inside a pass with colour targets
+    int nocolor = g_mt_split_nocolor && (g_rt.n <= 0 || (g_rt.n < 0 && g_rt.depth));
+    int split = (h.op == OP_DRAW || h.op == OP_DRAW_IDX) && g_mt_draws >= MT_SPLIT && (g_rt.n > 0 || nocolor);   // inside a pass, with colour targets or a non-depth-only segment
     if (((h.op == OP_SET_RT && g_mt_draws >= MT_DRAWS) || split) && g_nch < MT_MAXCH - 1) {
         chunk_close(hidx, p);
         chunk_open(hidx, p);
