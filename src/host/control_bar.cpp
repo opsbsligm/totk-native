@@ -47,8 +47,10 @@ static std::atomic<bool> pointer_active{false};
 static std::atomic<int> fps{-1}, request_w{0}, request_h{0}, perf_mode{0}, aniso_setting{0};
 // Internal scene scale (percent of the game's native scene size). A launch-time setting:
 // boot.c applies the persisted value before the game thread starts, and the guest caches
-// TOTK_SCENE_SCALE once. Changing it here persists for the next launch.
-static std::atomic<int> scene_scale{100};
+// TOTK_SCENE_SCALE once. Changing it here persists for the next launch. The default is 70:
+// the Deck measured a real GPU saving at 0.7 (frame p50 28.9 vs 30.9 ms, GPU p50 21.7 vs
+// 23.5-24.6 ms, 2026-12-27), and FSR upscales the output back, so the picture stays sharp.
+static std::atomic<int> scene_scale{70};
 static std::atomic<uint32_t> held_buttons{0}, suppressed_buttons{0};
 static std::atomic<bool> reset_input{false};
 static float hit_left, hit_top, hit_right, hit_bottom, touch_width, touch_height;
@@ -311,7 +313,7 @@ static void preferences(bool save) {
     if(n<0 || (size_t)n>=sizeof path) return;
     if(!save) {
         int a,rate,enabled,up,sharp;
-        int perf=0,an=0,fov=100,scale=100;
+        int perf=0,an=0,fov=100,scale=70;
         if(nd_control_preferences_read_camera(path,&a,&rate,&enabled,&up,&sharp,&perf,&an,&fov,&scale)) {
             anchor=a; fps=rate; gyro=enabled!=0;nd_fsr_configure(up,sharp); perf_mode=perf; aniso_setting=an; scene_scale=scale;
             nd_totk_camera_configure(fov);
