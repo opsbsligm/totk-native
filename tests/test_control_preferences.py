@@ -41,7 +41,7 @@ int main(int argc,char **argv) {
  fixture(p,"anchor=4\nfps=60\ngyro=1\nupscaler=1\nsharpness=50\nperf=1\naniso=5\n");assert(!nd_control_preferences_read_extended(p,&a,&f,&g,&u,&sharp,&perf,&an));
   int fov=-1,scale=-1;
   fixture(p,"anchor=4\nfps=60\ngyro=1\nupscaler=1\nsharpness=50\nperf=1\naniso=4\n");
-  assert(nd_control_preferences_read_camera(p,&a,&f,&g,&u,&sharp,&perf,&an,&fov,&scale));assert(fov==100 && scale==100);
+  assert(nd_control_preferences_read_camera(p,&a,&f,&g,&u,&sharp,&perf,&an,&fov,&scale));assert(fov==100 && scale==-1);
   const int fovs[]={70,100,150};char settings[128];
   for(unsigned i=0;i<sizeof fovs/sizeof *fovs;i++) {
    snprintf(settings,sizeof settings,"anchor=4\nfps=60\ngyro=1\nupscaler=1\nsharpness=50\nperf=1\naniso=4\nfov=%d\n",fovs[i]);fixture(p,settings);
@@ -64,9 +64,10 @@ int main(int argc,char **argv) {
    snprintf(settings,sizeof settings,"anchor=4\nfps=60\ngyro=1\nupscaler=1\nsharpness=50\nperf=1\naniso=4\nfov=100\nscene_scale=%s\n",bad_scale[i]);fixture(p,settings);
    int sc=75;assert(!nd_control_preferences_read_scene(p,&sc));assert(sc==75);
   }
-  // Older files without the field keep every other setting and the default scale.
+  // Older files without the field keep every other setting; the reader reports the
+  // -1 sentinel so boot.c and the control bar can apply the 70% launch default.
   fixture(p,"anchor=4\nfps=60\ngyro=1\nupscaler=1\nsharpness=50\nperf=1\naniso=4\nfov=100\n");
-  {int sc=-1;assert(nd_control_preferences_read_scene(p,&sc));assert(sc==100);}
+  {int sc=-1;assert(nd_control_preferences_read_scene(p,&sc));assert(sc==-1);}
   // The whole settings file stays within the 128-byte reader bound.
   fixture(p,"anchor=4\nfps=60\ngyro=1\nupscaler=1\nsharpness=50\nperf=1\naniso=4\nfov=100\nscene_scale=100\n");
   {struct stat st;assert(!stat(p,&st));assert(st.st_size<=128);}

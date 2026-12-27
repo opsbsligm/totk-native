@@ -36,14 +36,14 @@ static inline bool nd_control_preferences_read_camera(const char *path,int *anch
     // signed sentinel; all other fields and numeric caps remain unsigned.
     if(!strncmp(p,"fps=-1\n",7)) {f=-1;p+=7;}
     else if(!nd_control_pref_number(&p,"fps=",&f)) return false;
-    int u=0,s=50,pr=0,an=0,fo=100,sc=100;
+    int u=0,s=50,pr=0,an=0,fo=100,sc=-1;
     if(!nd_control_pref_number(&p,"gyro=",&g)) return false;
     if(*p && (!nd_control_pref_number(&p,"upscaler=",&u) || !nd_control_pref_number(&p,"sharpness=",&s))) return false;
     if(*p && !nd_control_pref_number(&p,"perf=",&pr)) return false;
     if(*p && !nd_control_pref_number(&p,"aniso=",&an)) return false;
     if(*p && !nd_control_pref_number(&p,"fov=",&fo)) return false;
     if(*p && !nd_control_pref_number(&p,"scene_scale=",&sc)) return false;
-    if(*p || a>=8 || g>1 || u>1 || s>100 || pr>2 || an>4 || fo<70 || fo>150 || sc<50 || sc>100 ||
+    if(*p || a>=8 || g>1 || u>1 || s>100 || pr>2 || an>4 || fo<70 || fo>150 || (sc!=-1 && (sc<50 || sc>100)) ||
        !(f==-1 || f==30 || f==40 || f==45 || f==60 || f==90 || f==120 || f==144)) return false;
     *anchor=a;*fps=f;*gyro=g;*upscaler=u;*sharpness=s;*perf=pr;*aniso=an;*fov=fo;*scale=sc;return true;
 }
