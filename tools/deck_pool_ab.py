@@ -136,10 +136,12 @@ class Deck:
         consecutive = 0
         for attempt in range(40):
             if attempt in (0, 3, 11, 23):
+                # Order matters: the baselayer properties must be on the root before the window takes
+                # focus, because Gamescope reads them when the focused window changes and ignores later
+                # property writes until the next focus event. A bare windowactivate on an unbound window
+                # leaves GAMESCOPE_FOCUSED_APP pinned to Steam (769) forever.
                 self.set_property('GAMESCOPECTRL_BASELAYER_APPID', f'413091, {APPID}, 769')
                 self.set_property('GAMESCOPECTRL_BASELAYER_WINDOW', self.window)
-                # Gamescope only updates GAMESCOPE_FOCUSED_APP when a window receives
-                # real keyboard focus; setting the baselayer property alone is not enough.
                 self.call(['xdotool', 'windowactivate', self.window])
             row = self.state()
             consecutive = consecutive + 1 if row['exact_window'] and row['exact_app'] else 0
