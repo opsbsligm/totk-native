@@ -139,10 +139,12 @@ class Deck:
                 # Order matters: the baselayer properties must be on the root before the window takes
                 # focus, because Gamescope reads them when the focused window changes and ignores later
                 # property writes until the next focus event. A bare windowactivate on an unbound window
-                # leaves GAMESCOPE_FOCUSED_APP pinned to Steam (769) forever.
+                # leaves GAMESCOPE_FOCUSED_APP pinned to Steam (769) forever. The activate itself can be
+                # a no-op when the window already owns focus, so nudge the focus away and back first.
                 self.set_property('GAMESCOPECTRL_BASELAYER_APPID', f'413091, {APPID}, 769')
                 self.set_property('GAMESCOPECTRL_BASELAYER_WINDOW', self.window)
-                self.call(['xdotool', 'windowactivate', self.window])
+                self.call(['xdotool', 'windowactivate', '--sync', self.window])
+                self.call(['xdotool', 'windowfocus', '--sync', self.window])
             row = self.state()
             consecutive = consecutive + 1 if row['exact_window'] and row['exact_app'] else 0
             if consecutive >= 4:
