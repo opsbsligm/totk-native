@@ -138,6 +138,9 @@ class Deck:
             if attempt in (0, 3, 11, 23):
                 self.set_property('GAMESCOPECTRL_BASELAYER_APPID', f'413091, {APPID}, 769')
                 self.set_property('GAMESCOPECTRL_BASELAYER_WINDOW', self.window)
+                # Gamescope only updates GAMESCOPE_FOCUSED_APP when a window receives
+                # real keyboard focus; setting the baselayer property alone is not enough.
+                self.call(['xdotool', 'windowactivate', self.window])
             row = self.state()
             consecutive = consecutive + 1 if row['exact_window'] and row['exact_app'] else 0
             if consecutive >= 4:
