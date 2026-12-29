@@ -32,15 +32,23 @@ python3 build.py build --dump /mnt/my-dump --work /mnt/totk-build
 
 ## 开发进度
 
-基线日期：2026-12-22（Asia/Shanghai）。当前阶段：G0 固定基线 + 差距矩阵，`hardware_validated=false`，Deck 实机切片验收尚未完成。
+基线日期：2026-12-29（Asia/Shanghai）。当前阶段：G0 固定基线 + 差距矩阵，`hardware_validated=false`，Deck 实机切片已部署但未经玩家实玩验收。
 
 近期主线（`main`，最新在前）：
 
+- 2026-12-29 Deck 焦点握手：先设 baselayer 属性、activate 为空时补一次 nudged、等游戏窗口标题出现再判定（`6a9a656`、`48eb8b3`、`5fe31f7`、`ef26dd3`，`!131`）。
+- 2026-12-27 构建与部署：`--pgo/--profile` 贯通 code 阶段（`f78328b`）；打包成功后清理被取代的 package 目录（`ac27ae5`）；`previous` 改记符号链接而非文本标记（`cf30bca`）；控制栏无该项时套用 70% 内部分辨率默认（`c5e5e2a`、`fb58d76`）。
+- 2026-12-26 提交侧归因与批处理：`mtl_sub_commit` 墙钟拆成具名分段（`6a55c60`）；一次性提交点归因 `TOTK_VK_SUBTAG`（`4d4c0d3`）；呈现输出 blit 折进下一帧提交，每帧只付一次 `vkQueueSubmit2`（`59ade08`、`30fe5c3`）；`vkQueueSubmit2` 成本按命令缓冲数分桶（`d9cdffd`）；纯深度 720x720 阴影通道可限速（`e68afcd`）。
+- 2026-12-25 PGO 与场景缩放：游戏代码 PGO 训练与优化构建（`402e613`）；clang 18 下探测而非硬编码 `-mllvm` 选项（`99d3faf`）；控制栏内部分辨率缩放 `TOTK_SCENE_SCALE`（`8a993b3`）；`pc_back` 逐帧耗时列（`7d388bc`）。
+- 2026-12-24 retire 线程写回按代走页，消除每页两次内核扫描（`edc1d20`）。
+- 2026-12-23 texture-pin 清扫决策拆为 begin/finish 两阶段，按墙钟预算分批释放（`0ec1be5`）。
 - 2026-12-22 图形层收敛：测量并合并游戏命令中冗余的全局屏障（`barrier-narrow`）；GPU pass profile 等待场景帧自身绘制完成后再开启（`passprof-scene-gate`）；passprof 门禁 harness 补 `_POSIX_C_SOURCE` 声明。
 - 2026-12-21 融合 present 呈现诊断：`nd_trace` 侧车与 stderr flow/stage 计时并存（`present-probe-merged`）。
 - 2026-12-19 Linux 逐票呈现诊断：present-trace 侧车、探针调用序号与源框像素和（`9615606c`）。
 - 2026-12-12 图形正确性一批修复：uniform 跨提交重复释放、按命令顺序同步重叠读写、按字节阻止过期 uniform 覆盖、inline uniform 更新不再提前结束 render pass；绘制繁忙时可选限速着色器预编译。
 - 2026-12-11 闪烁候选吸收社区翻译器全量修复（0007–0011）作为 D16 阴影比较修复。
+
+掌机现装 `20261228-pgoab-pgo`（源 `fdc59de`，`previous` 为 `20261228-pgoab-nopgo`，可回滚）。
 
 验收边界：上述均为源码、单元回归与 CI 静态/构建证据，不构成 Deck 实机可玩或长时稳定结论；六轴方向、实体按键、不同机器上的运行与性能由实际玩家验收，帧上限不是稳定帧率承诺。完整游戏构建与 Deck 部署属后续私有验收，不因 CI 绿色标为完成。
 
