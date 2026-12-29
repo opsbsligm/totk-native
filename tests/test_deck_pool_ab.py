@@ -1,4 +1,5 @@
 """The Deck A/B harness must reject incomplete samples and report the submission side honestly."""
+import argparse
 import hashlib
 import importlib.util
 import json
@@ -314,6 +315,19 @@ class HarnessTest(unittest.TestCase):
         for bad in ('BARRIER', '1BAD=1', 'A-B=1', '=1'):
             with self.assertRaises(SystemExit, msg=bad):
                 harness.arm_env([bad], baseline)
+
+    def test_the_write_watch_is_an_arm_of_its_own_and_an_env_arm_may_not_move_it(self):
+        """The copy arm's write watch is a named option, not an --env variable."""
+        self.assertIn('TOTK_WRITE_WATCH', harness.RESERVED_ENV)
+        with self.assertRaises(SystemExit):
+            harness.arm_env(['TOTK_WRITE_WATCH=0'], {'TOTK_POOL_COPY': '1'})
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest='command', required=True)
+        run = sub.add_parser('run')
+        run.add_argument('--dir', required=True)
+        run.add_argument('--write-watch', default='on', choices=('on', 'off'))
+        self.assertEqual(run.parse_args(['--dir', '/case']).write_watch, 'on')
+        self.assertEqual(run.parse_args(['--dir', '/case', '--write-watch', 'off']).write_watch, 'off')
 
     def test_last_frame_reads_the_end_of_a_growing_tsv(self):
         with tempfile.TemporaryDirectory() as name:

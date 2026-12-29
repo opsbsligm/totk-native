@@ -783,6 +783,8 @@ def run(args):
         pool_mem = args.pool_mem
         if pool_mem != 'cached':
             env['TOTK_POOL_MEM'] = pool_mem
+        if getattr(args, 'write_watch', 'on') == 'off':
+            env['TOTK_WRITE_WATCH'] = '0'
     env['TOTK_INPUT_FIFO'] = str(case / 'input.fifo')
     passprof = getattr(args, 'gpu_passprof_after', 0)
     if passprof:
@@ -948,6 +950,10 @@ def main():
     run_parser.add_argument('--pool-mode', required=True, choices=('import', 'copy'))
     run_parser.add_argument('--pool-mem', default='cached', choices=('cached', 'uncached', 'device'),
                             help='which host-visible memory the copies use (copy arm only)')
+    run_parser.add_argument('--write-watch', default='on', choices=('on', 'off'),
+                            help='the copy arm\'s GPU write watch (TOTK_WRITE_WATCH). "off" turns the watch off so an '
+                                 'arm can measure what the watch costs; the harness owns this variable, so an --env '
+                                 'arm may not set it. Default "on" keeps every earlier case comparable.')
     run_parser.add_argument('--commit', required=True, help='source_commit the release must report')
     run_parser.add_argument('--save-fixture', default=str(Path.home() / '.local/share/ultratears/'
                                                           'test-profiles/v8-opening-20261102/ultratears/userdata'))
