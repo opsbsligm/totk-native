@@ -36,6 +36,7 @@ python3 build.py build --dump /mnt/my-dump --work /mnt/totk-build
 
 近期主线（`main`，最新在前）：
 
+- 2026-12-29 P0 长帧归因两件套：A/B harness 把 copy 臂的 GPU 写观察变成自己的开关 `--write-watch on|off`（`d5cf46d`，`!132`）；出图线程等客体全局锁的逐帧列 `@main_gwait_ms` / `@main_gwait_n`（`b2919c8`，`!134`）。实测结论：长帧的额外时间全在 NVN 之外，写观察不是成因（关掉后长帧未减、帧率反降 4.35 FPS）。
 - 2026-12-29 Deck 焦点握手：先设 baselayer 属性、activate 为空时补一次 nudged、等游戏窗口标题出现再判定（`6a9a656`、`48eb8b3`、`5fe31f7`、`ef26dd3`，`!131`）。
 - 2026-12-27 构建与部署：`--pgo/--profile` 贯通 code 阶段（`f78328b`）；打包成功后清理被取代的 package 目录（`ac27ae5`）；`previous` 改记符号链接而非文本标记（`cf30bca`）；控制栏无该项时套用 70% 内部分辨率默认（`c5e5e2a`、`fb58d76`）。
 - 2026-12-26 提交侧归因与批处理：`mtl_sub_commit` 墙钟拆成具名分段（`6a55c60`）；一次性提交点归因 `TOTK_VK_SUBTAG`（`4d4c0d3`）；呈现输出 blit 折进下一帧提交，每帧只付一次 `vkQueueSubmit2`（`59ade08`、`30fe5c3`）；`vkQueueSubmit2` 成本按命令缓冲数分桶（`d9cdffd`）；纯深度 720x720 阴影通道可限速（`e68afcd`）。
