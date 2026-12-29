@@ -79,6 +79,11 @@ typedef struct thr {
 static thr_t *g_all;
 
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
+// P0 归因埋点（诊断）：出图线程（客体主线程 0x1001）等全局锁 G 的累计墙钟与次数。长帧里该线程自身
+// CPU 只有 ~2.5 ms 却耗 70+ ms，而 guest 让出时间仅 0.12 ms，所以要么在等 G，要么被宿主调度走。
+// 只有出图线程写，诊断行在同一线程读，故用普通静态量而非原子。
+static uint64_t g_main_g_wait_ns, g_main_g_wait_n;
+void dm_main_gwait_stats(uint64_t *ns, uint64_t *n) { *ns = g_main_g_wait_ns; *n = g_main_g_wait_n; }
 static void se_forget_handle_locked(uint32_t handle);
 #define MAX_H 4096
 static struct { int type; void *obj; } g_h[MAX_H];
@@ -380,6 +385,22 @@ static uint64_t yield_backoff_ns(uint64_t run_ns) {
 
 int svc_thread(int num, uint64_t *regs) {
     { thr_t *me = t_self; if (me) { me->last_svc = num; me->last_lr = regs[30]; me->last_fp = regs[29]; me->nsvc++; } }
+    // P0 归因（诊断）：出图线程（客体主线程 0x1001）每次进 SVC 时探测全局锁 G 是否被占。锁在手时它
+    // 进不来就停在这里；长帧里该线程自身 CPU 只有 ~2.5 ms 却耗 70+ ms，这个计数是区分「等 G」与
+    // 「被宿主调度走」的判据。探测失败立即重试到拿到为止，累计墙钟与次数；只有出图线程写，同线程读。
+    thr_t *mw = t_self;
+    if (mw && mw->handle == 0x1001) {
+        uint64_t t0 = now_ns();
+        int spins = 0;
+        while (pthread_mutex_trylock(&G) != 0) {
+            if (++spins > 4096) break;   // 埋点自身不得改变被测行为：探不到就放弃这一次，不计入
+            sched_yield();
+        }
+        if (spins <= 4096) {
+            pthread_mutex_unlock(&G);
+            g_main_g_wait_ns += now_ns() - t0; g_main_g_wait_n++;
+        }
+    }
 
     switch (num) {
     case 0x08: {  // CreateThread(→w1 句柄; x1 入口, x2 参数, x3 栈顶, w4 优先级, w5 核) | CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
