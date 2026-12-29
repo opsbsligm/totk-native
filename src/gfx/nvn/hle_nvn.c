@@ -2575,6 +2575,7 @@ static unsigned present_ticks(const win_t *o);
 extern void runtime_frame_step_update(uint64_t now_ns) __attribute__((weak_import));
 extern void movie_host_tick(void) __attribute__((weak_import));   /* TOTK runtime/movie_host.c: pre-rendered cutscenes at their own frame rate */
 __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // 宿主 hle_thread.c 提供真值；图形单测里为 0 | The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
+__attribute__((weak)) void dm_main_gwait_stats(uint64_t *ns, uint64_t *n) { *ns = 0; *n = 0; }   // P0 归因：出图线程等全局锁 G 的累计墙钟与次数；图形单测里为 0
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
 extern uint32_t mtl_present_qos(void);
 uint64_t g_frame_pub;
@@ -3069,6 +3070,15 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             trow(f, "@main_yield_n", (double)(yn2 - pyn2));
             trow(f, "@main_yield_ms", (double)(yns2 - pyns2) / 1e6);
             pyn2 = yn2; pyns2 = yns2;
+        }
+        // P0 归因：出图线程等全局锁 G 的逐帧增量。长帧里该线程自身 CPU 只有 ~2.5 ms 却耗 70+ ms，
+        // 这一列把它区分成「等 G」与「被宿主调度走」：等 G 则此列接近 work_ms，否则是调度。
+        {
+            static uint64_t pgn2, pgns2; uint64_t gns2 = 0, gn2 = 0;
+            dm_main_gwait_stats(&gns2, &gn2);
+            trow(f, "@main_gwait_ms", (double)(gns2 - pgns2) / 1e6);
+            trow(f, "@main_gwait_n", (double)(gn2 - pgn2));
+            pgns2 = gns2; pgn2 = gn2;
         }
         // 慢帧归因（只在开 DM_NVN_TSV 时取）：本帧出图线程 CPU 时间（换线程记 −1）、进程全部线程 CPU、取图等待按帧累计、出图调用时刻（与 GPU / 上屏时刻同基：进程起点 ms）
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
