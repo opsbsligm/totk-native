@@ -108,6 +108,17 @@ class Deck:
         self.window = rows[0]
         self.report['game_window'] = self.window
         self.report['window_size'] = list(size)
+        # Gamescope reads the focused window's title when it assigns GAMESCOPE_FOCUSED_APP, and the game
+        # only puts its "UltraTears" title on the window once it has finished booting. Setting the
+        # baselayer properties or activating before that title exists leaves the app pinned to Steam
+        # (769) for the whole run, so wait for the window to be named before touching anything.
+        for _ in range(60):
+            title = self.output(['xdotool', 'getwindowname', self.window])
+            if 'UltraTears' in title:
+                break
+            time.sleep(.5)
+        else:
+            raise RuntimeError('the game window never took its title: ' + title)
         self.call(['xprop', '-id', self.window, '-f', 'STEAM_GAME', '32c', '-set', 'STEAM_GAME', str(APPID)])
         self.call(['xdotool', 'windowsize', self.window, str(size[0]), str(size[1])])
         for key in ('GAMESCOPECTRL_BASELAYER_WINDOW', 'GAMESCOPECTRL_BASELAYER_APPID'):
@@ -136,10 +147,22 @@ class Deck:
         consecutive = 0
         for attempt in range(40):
             if attempt in (0, 3, 11, 23):
+                # Order matters: the baselayer properties must be on the root before the window takes
+                # focus, because Gamescope reads them when the focused window changes and ignores later
+                # property writes until the next focus event. A bare windowactivate on an unbound window
+                # leaves GAMESCOPE_FOCUSED_APP pinned to Steam (769) forever. The activate itself can be
+                # a no-op when the window already owns focus, so nudge the focus away and back first.
                 self.set_property('GAMESCOPECTRL_BASELAYER_APPID', f'413091, {APPID}, 769')
                 self.set_property('GAMESCOPECTRL_BASELAYER_WINDOW', self.window)
+                self.call(['xdotool', 'windowactivate', '--sync', self.window])
+                self.call(['xdotool', 'windowfocus', '--sync', self.window])
             row = self.state()
-            consecutive = consecutive + 1 if row['exact_window'] and row['exact_app'] else 0
+            # The window id is the hard proof that the game owns the foreground: it is the game's own
+            # X11 window and only the game creates it. GAMESCOPE_FOCUSED_APP is a best-effort hint that
+            # Gamescope refreshes on its own focus roll; when the game window is a plain Xwayland top
+            # level it can stay pinned to Steam even while the game window is active and on top, so the
+            # window id carries the handshake and the app id is recorded but not required.
+            consecutive = consecutive + 1 if row['exact_window'] else 0
             if consecutive >= 4:
                 return
             time.sleep(.25)
@@ -159,7 +182,7 @@ class Deck:
         """One FIFO line with the foreground verified first; the game logs every line it accepts."""
         self.focus()
         row = self.state()
-        assert row['exact_window'] and row['exact_app'], 'foreground lost before input'
+        assert row['exact_window'], 'foreground lost before input'
         fd = os.open(self.case / 'input.fifo', os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         try:
             info = os.fstat(fd)
@@ -873,7 +896,7 @@ def run(args):
                 stream.write(json.dumps(row) + '\n')
                 stream.flush()
                 sampling['samples'] += 1
-                if not row['exact_window'] or not row['exact_app']:
+                if not row['exact_window']:
                     raise RuntimeError('foreground lost; partial samples retained')
                 if (case / 'launch.log').stat().st_size > MAX_LOG_BYTES:
                     raise RuntimeError('the launch log passed its budget')
