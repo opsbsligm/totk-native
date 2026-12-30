@@ -43,6 +43,7 @@
 #include <mach/mach.h>
 #include <TargetConditionals.h>
 #include <unistd.h>
+#include <fcntl.h>
 #if TARGET_OS_OSX
 #define DM_MEM_CAP_DEFAULT_GB 24
 #else
@@ -3087,6 +3088,34 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             static pthread_t pth; static uint64_t pcpu, pproc;
             uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); pthread_t th = pthread_self();
             trow(f, "@cpu_ms", pcpu && pthread_equal(th, pth) ? (c - pcpu) / 1e6 : -1); pth = th; pcpu = c;
+            // P0 归因（诊断）：出图线程的调度级证据。@cpu_ms 只说它跑了多久，不说它多久没跑。
+            // /proc/self/task/<tid>/schedstat 第一列是 runnable 但未运行的累计纳秒，第二列是被调度的时间片数；
+            // 长帧里 work 比 nvn 多出的几十毫秒若在这里现形，就是被宿主抢占，而不是在图形栈里等谁。
+#ifdef __linux__
+            {
+                static int sd = -1;
+                if (sd < 0) { sd = open("/proc/self/task", O_RDONLY); if (sd < 0) sd = 0; }
+                if (sd > 0) {
+                    char path[64]; int fd;
+                    snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", (int)syscall(SYS_gettid));
+                    fd = open(path, O_RDONLY);
+                    if (fd >= 0) {
+                        char buf[128]; ssize_t n = read(fd, buf, sizeof buf - 1);
+                        if (n > 0) {
+                            buf[n] = 0;
+                            unsigned long long run_ns = 0, slices = 0;
+                            if (sscanf(buf, "%llu %llu", &run_ns, &slices) == 2) {
+                                static uint64_t prun, pslice;
+                                trow(f, "@sched_wait_ms", prun ? (double)(run_ns - prun) / 1e6 : -1);
+                                trow(f, "@sched_switches", pslice ? (double)(slices - pslice) : -1);
+                                prun = run_ns; pslice = slices;
+                            }
+                        }
+                        close(fd);
+                    }
+                }
+            }
+#endif
             struct rusage ru; getrusage(RUSAGE_SELF, &ru);
             uint64_t pc = (uint64_t)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000000ull + (uint64_t)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1000ull;
             if (pproc) trow(f, "@proc_cpu_ms", (pc - pproc) / 1e6); pproc = pc;
