@@ -58,6 +58,10 @@ WINDOW_W, WINDOW_H = 1280, 800
 REQUIRED_METRICS = ['@frame_ms', '@nvn_ms', '@sub_wall_ms', '@sub_cpu_ms',
                     '@queue_lock_ms', '@queue_api_ms', '@present_effective_ticks']
 OPTIONAL_METRICS = ['@work_ms', '@proc_cpu_ms', '@upload_ms', '@mprotect_ms', '@gpu_ms']
+# The scheduler columns are optional: a build without the schedstat probe simply lacks them, and a frame whose
+# baseline is unknown (first sample, thread change) carries -1 and is excluded from the statistics like any other
+# negative value.
+OPTIONAL_METRICS += ['@sched_wait_ms', '@sched_switches']
 # Variables the harness owns: the pool backing (which of the two is set defines the arm), the isolated save/cache
 # paths, the TSV output, the input fifo, and the profiling switches. They are cleared from the inherited environment
 # so a case measures the arm and nothing else, and an --env arm may not set them either.

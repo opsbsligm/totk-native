@@ -135,6 +135,34 @@ class HarnessTest(unittest.TestCase):
                           summary['limits'])
             self.assertTrue((case / 'timing-summary.json').is_file())
 
+    def test_schedstat_rows_are_reported_as_measured_and_missing_as_na(self):
+        with tempfile.TemporaryDirectory() as name:
+            case = Path(name)
+            write_case(case, 100, 200)
+            rows = [line for line in (case / 'frame-timing.tsv').read_text().splitlines()]
+            extra = []
+            for number in range(101, 200):
+                if number == 101:
+                    extra.append(f'{number}\t@sched_wait_ms\t-1')
+                    extra.append(f'{number}\t@sched_switches\t-1')
+                elif number == 150:
+                    extra.append(f'{number}\t@sched_wait_ms\t2.5')
+                    extra.append(f'{number}\t@sched_switches\t3')
+                else:
+                    extra.append(f'{number}\t@sched_wait_ms\t1.0')
+                    extra.append(f'{number}\t@sched_switches\t2')
+            (case / 'frame-timing.tsv').write_text('\n'.join(rows + extra) + '\n')
+            summary = harness.summarize(case)
+            wait = summary['metrics_ms']['@sched_wait_ms']
+            self.assertEqual(wait['frames'], 98)                      # the -1 first sample is excluded
+            self.assertAlmostEqual(wait['mean'], (97 * 1.0 + 2.5) / 98, places=6)
+            switches = summary['metrics_ms']['@sched_switches']
+            self.assertEqual(switches['frames'], 98)
+            self.assertAlmostEqual(switches['mean'], (97 * 2.0 + 3.0) / 98, places=6)
+            write_case(case, 100, 200)
+            summary = harness.summarize(case)
+            self.assertNotIn('@sched_wait_ms', summary['metrics_ms'])
+
     def test_a_gpu_pass_profiled_run_is_flagged_as_a_diagnostic(self):
         with tempfile.TemporaryDirectory() as name:
             case = Path(name)
