@@ -2577,10 +2577,11 @@ extern void runtime_frame_step_update(uint64_t now_ns) __attribute__((weak_impor
 extern void movie_host_tick(void) __attribute__((weak_import));   /* TOTK runtime/movie_host.c: pre-rendered cutscenes at their own frame rate */
 __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // 宿主 hle_thread.c 提供真值；图形单测里为 0 | The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
 __attribute__((weak)) void dm_main_gwait_stats(uint64_t *ns, uint64_t *n) { *ns = 0; *n = 0; }   // P0 归因：出图线程等全局锁 G 的累计墙钟与次数；图形单测里为 0
+__attribute__((weak)) void dm_main_block_stats(uint64_t *ns, uint64_t *n) { (void)ns; (void)n; }   // P0 归因：出图线程在 guest 等待原语上按种类阻塞的累计墙钟与次数；图形单测里为空
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
 extern uint32_t mtl_present_qos(void);
 uint64_t g_frame_pub;
-static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // 取图里节拍等待 / 等出图队列归还的累计，出图时按帧记（一帧内可有多次取图） | Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
+static uint64_t g_acq_wait_ns, g_pq_wait_ns, g_xp_wait_ns; static uint32_t g_xp_wait_n;   // 取图里节拍等待 / 等出图队列归还 / 等上一张出图job的累计，出图时按帧记（一帧内可有多次取图） | Accumulated display-link wait / wait for the present queue to return / wait for the previous present job inside acquire, recorded per frame at present (there can be several acquires within one frame)
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
 extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同基） | Host process start point (main.c; same base as the UIMSG timestamps)
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
@@ -2607,7 +2608,9 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     g_acq_wait_ns += wait; trow(g_frame, "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
     // 该张上一次出图还没被出图线程处理完（显示跟不上、落后一整轮交换链）：等它归还，再交给游戏画
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
-    if (async_replay() && *idx < 4 && g_xp_win == o) x_wait_job(g_xp_job[*idx]);   // TOTK: that image's last present has run (its ticket is set)
+    if (async_replay() && *idx < 4 && g_xp_win == o) {   // TOTK: that image's last present has run (its ticket is set)
+        uint64_t xw0 = now_ns(); x_wait_job(g_xp_job[*idx]); g_xp_wait_ns += now_ns() - xw0; g_xp_wait_n++;   // P0 归因：等上一张出图job的累计墙钟与次数
+    }
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
     if (tk) { uint64_t w0 = now_ns(); mtl_present_wait(tk); g_pq_wait_ns += now_ns() - w0; }
     /* TOTK: the acquire sync means "this swapchain texture is no longer read by the display path". mtl_present_wait above
@@ -3081,9 +3084,25 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             trow(f, "@main_gwait_n", (double)(gn2 - pgn2));
             pgns2 = gns2; pgn2 = gn2;
         }
+        // P0 归因（诊断）：出图线程在 guest 等待原语上阻塞的逐帧增量，按种类分开（1 锁 2 条件 3 地址 4 同步对象）。
+        // 长帧里 work_ms 超额 50+ ms 而等 G、让出、调度排队都接近 0，这一列把缺口指到具体哪一种等待。
+        {
+            static uint64_t pbn2[5], pbns2[5]; uint64_t bns2[5] = {0}, bn2[5] = {0};
+            dm_main_block_stats(bns2, bn2);
+            static const char *const bname[4] = { "lock", "cond", "addr", "sync" };
+            for (int k = 1; k <= 4; k++) {
+                char key[24];
+                snprintf(key, sizeof key, "@main_block_%s_ms", bname[k - 1]);
+                trow(f, key, (double)(bns2[k] - pbns2[k]) / 1e6);
+                snprintf(key, sizeof key, "@main_block_%s_n", bname[k - 1]);
+                trow(f, key, (double)(bn2[k] - pbn2[k]));
+                pbns2[k] = bns2[k]; pbn2[k] = bn2[k];
+            }
+        }
         // 慢帧归因（只在开 DM_NVN_TSV 时取）：本帧出图线程 CPU 时间（换线程记 −1）、进程全部线程 CPU、取图等待按帧累计、出图调用时刻（与 GPU / 上屏时刻同基：进程起点 ms）
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
         trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
+        trow(f, "@xp_wait_ms", g_xp_wait_ns / 1e6); trow(f, "@xp_wait_n", (double)g_xp_wait_n);   // P0 归因：等上一张出图job的累计墙钟与次数
         if (frame_rec()) {
             static pthread_t pth; static uint64_t pcpu, pproc;
             uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); pthread_t th = pthread_self();
@@ -3205,7 +3224,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             }
         }
     } else atomic_store(&g_nvn_ns, 0);
-    g_acq_wait_ns = g_pq_wait_ns = 0;
+    g_acq_wait_ns = g_pq_wait_ns = g_xp_wait_ns = 0; g_xp_wait_n = 0;
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // 长帧日志（缺省开，DM_LONGFRAME=0 关）：整帧 > 20 ms 或 GPU > 16.7 ms、且明显高于近况，才打一行 | long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }

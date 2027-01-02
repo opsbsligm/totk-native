@@ -84,6 +84,12 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 // 只有出图线程写，诊断行在同一线程读，故用普通静态量而非原子。
 static uint64_t g_main_g_wait_ns, g_main_g_wait_n;
 void dm_main_gwait_stats(uint64_t *ns, uint64_t *n) { *ns = g_main_g_wait_ns; *n = g_main_g_wait_n; }
+// P0 归因埋点（诊断）：出图线程（客体主线程 0x1001）在 guest 等待原语上阻塞的累计墙钟，按等待种类分开。
+// 长帧里该线程自身 CPU 只有 ~2.4 ms 却耗 78+ ms，而已有的三列（等全局锁 G、让出、调度排队）都接近 0，
+// 所以缺口落在没被测到的等待上：条件变量（0x1C）、WaitForAddress（0x34）、WaitSynchronization（0x18）。
+// block() 是这三种等待的唯一入口，在这里按种类记账，出图线程读同一线程的计数。
+static uint64_t g_main_block_ns[5], g_main_block_n[5];   // 下标 = block() 的 kind（1 锁 2 条件 3 地址 4 同步对象）
+void dm_main_block_stats(uint64_t *ns, uint64_t *n) { for (int k = 0; k < 5; k++) { ns[k] = g_main_block_ns[k]; n[k] = g_main_block_n[k]; } }
 static void se_forget_handle_locked(uint32_t handle);
 #define MAX_H 4096
 static struct { int type; void *obj; } g_h[MAX_H];
@@ -235,6 +241,12 @@ int runtime_current_core(void) { thr_t *t = me_or_null(); return t ? (t->cur_cor
 static int64_t block(thr_t *t,int kind,int64_t ns) {
     if (ns == 0) return block_inner(t, kind, ns);
     core_put(t); int64_t r = block_inner(t, kind, ns); core_take(t); return r;
+}
+static int64_t block_accounted(thr_t *t, int kind, int64_t ns) {   /* the guest main thread's waits, timed per kind */
+    if (!t || t->handle != 0x1001 || kind < 1 || kind > 4) return block(t, kind, ns);
+    uint64_t t0 = now_ns(); int64_t r = block(t, kind, ns);
+    g_main_block_ns[kind] += now_ns() - t0; g_main_block_n[kind]++;
+    return r;
 }
 static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
@@ -483,7 +495,7 @@ int svc_thread(int num, uint64_t *regs) {
         thr_t *t = cur(); uint64_t addr = regs[1];
         pthread_mutex_lock(&G);
         int64_t r = 0;
-        if (ld32(addr) == ((uint32_t)regs[0] | WAITERS_BIT)) { t->waddr = addr; t->wtag = (uint32_t)regs[2]; r = block(t, 1, -1); }
+        if (ld32(addr) == ((uint32_t)regs[0] | WAITERS_BIT)) { t->waddr = addr; t->wtag = (uint32_t)regs[2]; r = block_accounted(t, 1, -1); }
         pthread_mutex_unlock(&G);
         regs[0] = (uint64_t)r; return 1;
     }
@@ -513,7 +525,7 @@ int svc_thread(int num, uint64_t *regs) {
         st32(key, 1);
         t->wkey = key; t->waddr = addr; t->wtag = (uint32_t)regs[2];
 #endif
-        int64_t r = block(t, 2, (int64_t)regs[3]);   // 超时：不重新拿锁（用户态自己拿） | Timeout: the lock is not re-acquired (user mode takes it itself)
+        int64_t r = block_accounted(t, 2, (int64_t)regs[3]);   // 超时：不重新拿锁（用户态自己拿） | Timeout: the lock is not re-acquired (user mode takes it itself)
         pthread_mutex_unlock(&G);
         regs[0] = (uint64_t)r; return 1;
     }
@@ -534,7 +546,7 @@ int svc_thread(int num, uint64_t *regs) {
         int ok = type == 2 ? (int32_t)v == val : (int32_t)v < val;
         if (ok && type == 1) { while (!cas32(addr, &v, v - 1)) if (!((int32_t)v < val)) { ok = 0; break; } }
         if (!ok) r = R_BAD_STATE;
-        else { t->waddr = addr; r = block(t, 3, (int64_t)regs[3]); }
+        else { t->waddr = addr; r = block_accounted(t, 3, (int64_t)regs[3]); }
         pthread_mutex_unlock(&G);
         regs[0] = (uint64_t)r; return 1;
     }
@@ -594,7 +606,7 @@ int svc_thread(int num, uint64_t *regs) {
             if (idx >= 0) { r = 0; break; }
             int64_t left = ns < 0 ? -1 : ns == 0 ? 0 : deadline - (dm_detclock_enabled() ? (int64_t)guest_ns() : now_mono_ns());
             if (ns > 0 && left <= 0) { r = R_TIMEOUT; break; }
-            if (block(t, 4, left) == R_TIMEOUT) { r = R_TIMEOUT; break; }
+            if (block_accounted(t, 4, left) == R_TIMEOUT) { r = R_TIMEOUT; break; }
         }
         pthread_mutex_unlock(&G);
         regs[0] = (uint64_t)r; regs[1] = idx >= 0 ? (uint64_t)idx : 0; return 1;
