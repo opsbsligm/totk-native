@@ -3089,8 +3089,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); pthread_t th = pthread_self();
             trow(f, "@cpu_ms", pcpu && pthread_equal(th, pth) ? (c - pcpu) / 1e6 : -1); pth = th; pcpu = c;
             // P0 归因（诊断）：出图线程的调度级证据。@cpu_ms 只说它跑了多久，不说它多久没跑。
-            // /proc/self/task/<tid>/schedstat 第一列是 runnable 但未运行的累计纳秒，第二列是被调度的时间片数；
-            // 长帧里 work 比 nvn 多出的几十毫秒若在这里现形，就是被宿主抢占，而不是在图形栈里等谁。
+            // /proc/self/task/<tid>/schedstat 三列依次是 CPU 运行纳秒、运行队列等待纳秒、时间片数
+            // （内核文档 Documentation/scheduler/sched-stats.rst）；长帧里 work 比 nvn 多出的几十毫秒
+            // 若出现在等待列，就是被宿主抢占，而不是在图形栈里等谁。首样与换线程时基线未知，写 -1。
 #ifdef __linux__
             {
                 static int sd = -1;
@@ -3103,12 +3104,19 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
                         char buf[128]; ssize_t n = read(fd, buf, sizeof buf - 1);
                         if (n > 0) {
                             buf[n] = 0;
-                            unsigned long long run_ns = 0, slices = 0;
-                            if (sscanf(buf, "%llu %llu", &run_ns, &slices) == 2) {
-                                static uint64_t prun, pslice;
-                                trow(f, "@sched_wait_ms", prun ? (double)(run_ns - prun) / 1e6 : -1);
-                                trow(f, "@sched_switches", pslice ? (double)(slices - pslice) : -1);
-                                prun = run_ns; pslice = slices;
+                            unsigned long long run_ns = 0, wait_ns = 0, slices = 0;
+                            if (sscanf(buf, "%llu %llu %llu", &run_ns, &wait_ns, &slices) == 3) {
+                                static uint64_t prun = 0, pwait = 0, pslice = 0;
+                                static int tid = 0, primed = 0;
+                                int cur = (int)syscall(SYS_gettid);
+                                if (!primed || tid != cur) {
+                                    primed = 1; tid = cur; prun = run_ns; pwait = wait_ns; pslice = slices;
+                                    trow(f, "@sched_wait_ms", -1); trow(f, "@sched_switches", -1);
+                                } else {
+                                    trow(f, "@sched_wait_ms", (double)(wait_ns - pwait) / 1e6);
+                                    trow(f, "@sched_switches", (double)(slices - pslice));
+                                }
+                                prun = run_ns; pwait = wait_ns; pslice = slices;
                             }
                         }
                         close(fd);
